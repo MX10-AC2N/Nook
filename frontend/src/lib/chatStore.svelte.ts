@@ -367,9 +367,77 @@ function _handleWsMessage(msg: Record<string, unknown>): void {
 
   if (type === 'message_edited') {
     const id      = msg.message_id as string;
-    const content = msg.content as string;
+    const convId  = msg.conversation_id as string;
+    const encrypted = msg.encrypted as boolean;
+    const ciphertext = msg.content as string;
+    const nonce = (msg.nonce as string | null) ?? null;
+    const groupKeyVersion = (msg.group_key_version as number | null) ?? null;
+    const senderKeyVersion = (msg.sender_key_version as number | null) ?? null;
     const editedAt = msg.edited_at as number;
-    messagesStore.update(msgs => msgs.map(m => m.id === id ? { ...m, content, edited_at: editedAt } : m));
+
+    const apply = (plaintext: string) => {
+      messagesStore.update(msgs => msgs.map(m => m.id === id ? {
+        ...m,
+        content: plaintext,
+        encrypted: false,
+        nonce,
+        group_key_version: groupKeyVersion,
+        sender_key_version: senderKeyVersion,
+        edited_at: editedAt,
+      } : m));
+    };
+
+    // Le message doit exister dans la conversation ouverte (sinon on ignore :
+    // un édition d'une autre conversation ne doit pas apparaître ici).
+    const idx = get(messagesStore).findIndex(m => m.id === id);
+    if (idx === -1) return;
+
+    if (!encrypted) {
+      apply(ciphertext);
+      return;
+    }
+
+    const current = get(messagesStore)[idx];
+    if (cryptoStore.ready && hasKeys() && nonce) {
+      // Traitement asynchrone (déchiffrement) : on n'attend pas dans le handler WS synchrone.
+      void (async () => {
+        try {
+          const plaintext = await decryptMessage({
+            messageId: id,
+            conversationId: convId,
+            ciphertext,
+            nonce,
+            senderPubkeyB64: current.sender_public_key || '',
+            senderKeyVersion: senderKeyVersion ?? undefined,
+            groupKeyVersion: groupKeyVersion ?? undefined,
+          });
+          apply(plaintext);
+        } catch (e) {
+          // On met à jour les enveloppes mais on garde l'affichage courant :
+          // _decryptAllIfReady retentera si le message reste marqué chiffré.
+          console.warn('[WS] Échec déchiffrement du message édité', id, e);
+          messagesStore.update(msgs => msgs.map(m => m.id === id ? {
+            ...m,
+            nonce,
+            group_key_version: groupKeyVersion,
+            sender_key_version: senderKeyVersion,
+            edited_at: editedAt,
+          } : m));
+        }
+      })();
+    } else {
+      // Crypto non prêt : on expose le message comme chiffré avec les NOUVELLES
+      // enveloppes, pour que _decryptAllIfReady le déchiffre au prochain passage.
+      messagesStore.update(msgs => msgs.map(m => m.id === id ? {
+        ...m,
+        content: '🔒 Message chiffré (clé indisponible)',
+        encrypted: true,
+        nonce,
+        group_key_version: groupKeyVersion,
+        sender_key_version: senderKeyVersion,
+        edited_at: editedAt,
+      } : m));
+    }
     return;
   }
 
@@ -814,10 +882,29 @@ export async function editMessage(msgId: string, convId: string, newContent: str
       method: 'PATCH', headers: { 'Content-Type': 'application/json' },
       credentials: 'include', body: JSON.stringify(body),
     });
-    if (!res.ok) return false;
-    // Optimistic local update (WS will confirm or overwrite)
-    const editedAt = Math.floor(Date.now() / 1000);
-    messagesStore.update(msgs => msgs.map(m => m.id === msgId ? { ...m, content: newContent, edited_at: editedAt } : m));
+    if (!res.ok) {
+      // On conserve le brouillon côté composant (submitEdit n'annule pas en cas d'échec)
+      // et on affiche l'erreur serveur plutôt qu'un échec silencieux.
+      let detail = '';
+      try {
+        const errBody = await res.json() as { error?: string };
+        if (errBody?.error) detail = ` — ${errBody.error}`;
+      } catch { /* réponse non JSON */ }
+      chatStore.e2eeWarning = `Échec de la modification (HTTP ${res.status})${detail}. Modification non enregistrée.`;
+      console.error('[editMessage] échec PATCH', res.status, detail);
+      return false;
+    }
+    // Le serveur renvoie le message mis à jour (ciphertext + nonce + versions) :
+    // on fusionne les métadonnées d'enveloppe et on garde le clair saisi localement.
+    const updated = await res.json().catch(() => null) as Partial<ChatMessage> | null;
+    if (updated && updated.id) {
+      messagesStore.update(msgs => msgs.map(m => m.id === msgId ? {
+        ...m,
+        ...updated,
+        content: newContent.trim(),
+        encrypted: false,
+      } : m));
+    }
     return true;
   } catch { return false; }
 }

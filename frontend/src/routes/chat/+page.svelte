@@ -1191,7 +1191,13 @@
 
   async function submitEdit() {
     if (!editingMsgId || !editingContent.trim()) { cancelEdit(); return; }
-    await editMessage(editingMsgId, activeConvId, editingContent.trim());
+    const ok = await editMessage(editingMsgId, activeConvId, editingContent.trim());
+    if (!ok) {
+      // Échec (E2EE indisponible, chiffrement, réseau, serveur) : on conserve
+      // le brouillon et l'avertissement affiché — aucune perte de saisie.
+      console.warn('[Edit] modification non appliquée, brouillon conservé');
+      return;
+    }
     cancelEdit();
   }
 
@@ -2102,7 +2108,9 @@
   .e2ee-warning-banner {
     padding: .4rem .8rem;
     font-size: .78rem;
-    color: #dc2626;
+    /* #b91c1c sur #fef2f2 = 5.91:1 (WCAG AA minimum 4.5:1 pour texte normal) ;
+       l'ancienne teinte #dc2626 ne faisait que 4.41:1. */
+    color: #b91c1c;
     background: var(--error-bg, #fef2f2);
     border-bottom: 1px solid var(--border, #e2e8f0);
   }

@@ -251,20 +251,25 @@ export async function resetCrypto(userId: string, password: string): Promise<boo
     // 4. Stocker dans IndexedDB
     await storeKeysInIndexedDB(userId, newKeyPair.publicKey, encryptedPrivKey);
 
-    // 5. Activer le store
+    // 5. Enregistrer la clé publique sur le serveur AVANT d'activer le store
+    //    (pas de `ready` fantôme si l'enregistrement échoue : le client garderait
+    //    des clés non synchronisées et enverrait des messages non déchiffrables)
+    await registerPublicKeyOnServer(newKeyPair.publicKey);
+    console.info('[cryptoStore] Nouvelle clé publique enregistrée sur le serveur ✓');
+
+    // 6. Activer le store seulement maintenant que la clé est persistée ET synchronisée
     _keyPair           = newKeyPair;
     cryptoStore.userId = userId;
     cryptoStore.ready  = true;
-
-    // 6. Enregistrer la nouvelle clé publique sur le serveur
-    // BUG-005 FIX: await pour garantir l'enregistrement avant tout envoi de message
-    await registerPublicKeyOnServer(newKeyPair.publicKey);
-    console.info('[cryptoStore] Nouvelle clé publique enregistrée sur le serveur ✓');
 
     console.info('[cryptoStore] Nouvelle clé E2EE générée et activée ✓');
     return true;
 
   } catch (e: any) {
+    // Aucun ready fantôme en cas d'échec : on garantit l'état inactif.
+    cryptoStore.ready  = false;
+    cryptoStore.userId = null;
+    _keyPair           = null;
     const msg = e?.message ?? String(e);
     cryptoStore.error = 'Échec de la régénération des clés : ' + msg;
     console.error('[cryptoStore] resetCrypto:', e);
