@@ -5,7 +5,7 @@
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import { sodiumState } from '$lib/sodium.svelte.js';
-  import { cryptoStore, unlockCrypto, hasKeys, restoreFromLocalStorage, restoreFromSessionStorage } from '$lib/cryptoStore.svelte';
+  import { cryptoStore, unlockCrypto, clearLegacyPlaintextKeyCache } from '$lib/cryptoStore.svelte';
   import { chatStore } from '$lib/chatStore.svelte.ts';
 
   let { children } = $props();
@@ -51,6 +51,8 @@
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem('nook_crypto_key');
     }
+    // Effacer aussi les éventuels caches de clé en clair résiduels (migrations)
+    clearLegacyPlaintextKeyCache();
     authStore.logout();
     closeMenu();
     goto('/login');
@@ -149,15 +151,19 @@
     try {
       await authStore.init();
 
-      // Au reload: si authentifié, débloquer E2EE avec le mot de passe (localStorage)
-      // Stratégie : essayer d'abord restoreFromLocalStorage (rapide, clés en localStorage),
-      // puis unlockCrypto (charge depuis IndexedDB, source de vérité).
-      // On ne fait PLUS confiance à restoreFromSessionStorage() seul qui restaurait
-      // des clés brutes potentiellement obsolètes (problème "clé indisponible" au refresh).
-      // Maintenant on l'utilise comme fallback rapide pendant qu'unlockCrypto s'exécute.
+      // Au reload: si authentifié, débloquer E2EE avec le mot de passe (localStorage).
+      // B2 : uniquement IndexedDB chiffré + mot de passe via unlockCrypto().
+      // Aucun restoreFromLocalStorage/SessionStorage (clés en clair supprimées) :
+      // si le mot de passe est absent ou l'unlock échoue, cryptoStore reste !ready
+      // et l'envoi est bloqué avec avertissement (mode dégradé explicite).
+      // O4 : le WASM libsodium est chargé ici (dans unlockCrypto) avant loading=false,
+      // car il est nécessaire pour déchiffrer la clé privée depuis IndexedDB.
       if (authStore.isAuthenticated) {
         try {
           console.log('[layout] authStore.user.id:', authStore.user?.id);
+          // B2 : on efface les éventuels caches de clé en clair résiduels
+          // (migrations anciennes) avant tout déverrouillage.
+          clearLegacyPlaintextKeyCache();
           const sessionKey = typeof localStorage !== 'undefined'
             ? (localStorage.getItem('nook_crypto_key') || sessionStorage.getItem('nook_crypto_key'))
             : null;
@@ -169,40 +175,18 @@
             const result = await unlockCrypto(authStore.user.id, sessionKey);
             console.log('[layout] unlockCrypto result:', result);
             if (!result) {
-              // unlockCrypto a échoué — essayer restoreFromLocalStorage puis sessionStorage comme fallback
-              console.warn('[layout] unlockCrypto failed, trying restoreFromLocalStorage fallback');
-              const restored = restoreFromLocalStorage();
-              console.log('[layout] restoreFromLocalStorage result:', restored);
-              if (!restored) {
-                console.warn('[layout] restoreFromLocalStorage also failed, trying sessionStorage');
-                const restored2 = restoreFromSessionStorage();
-                console.log('[layout] restoreFromSessionStorage result:', restored2);
-              }
+              // B1/B2 : AUCUN fallback en clair. cryptoStore reste !ready et
+              // cryptoStore.error explique pourquoi (mot de passe/IndexedDB).
+              console.warn('[layout] unlockCrypto échoué — E2EE indisponible, envoi bloqué (pas de fallback en clair)');
             }
           } else {
-            // sessionKey ou user.id manquant — essayer restoreFromLocalStorage quand même
-            // (les clés peuvent être en localStorage même sans sessionKey/password)
-            console.warn('[layout] nook_crypto_key not in localStorage/sessionStorage or user.id missing — trying restoreFromLocalStorage fallback');
-            const restored = restoreFromLocalStorage();
-            console.log('[layout] restoreFromLocalStorage result:', restored);
-            if (!restored) {
-              const restored2 = restoreFromSessionStorage();
-              console.log('[layout] restoreFromSessionStorage result:', restored2);
-            }
+            // Aucun mot de passe crypto disponible (ou user.id manquant) :
+            // on ne restaure rien en clair. E2EE reste indisponible jusqu'au
+            // prochain login/unlock explicite avec mot de passe.
+            console.warn('[layout] mot de passe crypto absent ou user.id manquant — E2EE non déverrouillé (aucun fallback en clair)');
           }
         } catch (e) {
           console.warn('[layout] Crypto unlock au reload échoué:', e);
-          // Fallback : essayer restoreFromLocalStorage puis sessionStorage
-          try {
-            const restored = restoreFromLocalStorage();
-            console.log('[layout] restoreFromLocalStorage fallback result:', restored);
-            if (!restored) {
-              const restored2 = restoreFromSessionStorage();
-              console.log('[layout] restoreFromSessionStorage fallback result:', restored2);
-            }
-          } catch (e2) {
-            console.warn('[layout] restoreFromSessionStorage fallback also failed:', e2);
-          }
         }
       }
     } catch (err) {
@@ -244,9 +228,13 @@
 {:else}
   <a href="#main-content" class="skip-link">Aller au contenu</a>
 
-  {#if sodiumState.error && authStore.isAuthenticated && !cryptoStore.ready && !$page.url.pathname.startsWith('/login') && !$page.url.pathname.startsWith('/invite') && !$page.url.pathname.startsWith('/register')}
+  {#if authStore.isAuthenticated
+      && !$page.url.pathname.startsWith('/login')
+      && !$page.url.pathname.startsWith('/invite')
+      && !$page.url.pathname.startsWith('/register')
+      && (!cryptoStore.ready || !!cryptoStore.error || !!sodiumState.error)}
     <div class="crypto-warning-banner" role="alert">
-      ⚠️ Chiffrement de bout en bout indisponible — messages envoyés en clair.
+      ⚠️ Chiffrement de bout en bout indisponible — l'envoi de messages est bloqué.
     </div>
   {/if}
 
