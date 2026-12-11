@@ -39,7 +39,8 @@
       // Si absentes → génération initiale automatique (nouveau compte approuvé).
       // Si présentes → déchiffrement avec le mot de passe.
       // En cas d'échec réseau ou de clés corrompues → on laisse passer vers /chat
-      // (le store restera !ready, les messages seront envoyés en clair).
+      // (le store restera !ready : l'envoi sera BLOQUÉ avec un avertissement,
+      // pas de fallback en clair).
       const e2eeOk = await unlockCrypto(user.id, password);
       if (!e2eeOk) {
         // Non bloquant : l'utilisateur peut quand même utiliser le chat
@@ -49,7 +50,11 @@
       // Persister le mot de passe en localStorage pour le déverrouillage E2EE au reload
       // Utilise localStorage (pas sessionStorage) pour survivre à la fermeture du navigateur
       // sur mobile. Le mot de passe est utilisé pour déchiffrer la clé privée stockée
-      // dans IndexedDB — sans la clé privée en clair nulle part, c'est acceptable.
+      // dans IndexedDB.
+      // LIMITES CONNUES (suivi séparé) : le mot de passe reste en clair dans
+      // localStorage/sessionStorage — un XSS pourrait le voler et déchiffrer la clé
+      // privée. On ne le supprime pas ici pour ne pas casser le reload sans
+      // réauthentification ; un vrai correctif exigerait un prompt au reload.
       if (typeof localStorage !== 'undefined') {
         localStorage.setItem('nook_crypto_key', password);
       }

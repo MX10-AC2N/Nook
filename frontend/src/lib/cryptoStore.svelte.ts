@@ -71,85 +71,30 @@ export const cryptoStore = $state<CryptoStoreState>({
 let _keyPair: KeyPair | null = null;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Restauration depuis localStorage (appelée explicitement côté client)
+// Nettoyage des anciens caches en clair (migrations antérieures)
 // ─────────────────────────────────────────────────────────────────────────────
-export function restoreFromLocalStorage(): boolean {
-  if (typeof localStorage === 'undefined') return false;
-  // Garde anti état fantôme : ready=true mais _keyPair=null → on nettoie
-  if (cryptoStore.ready && !_keyPair) {
-    console.warn('[cryptoStore] Ghost ready state detected — resetting');
-    cryptoStore.ready = false;
-    localStorage.removeItem('nook_privkey');
-    localStorage.removeItem('nook_pubkey');
-    localStorage.removeItem('nook_userid');
-  }
-  if (cryptoStore.ready && _keyPair) {
-    console.log('[cryptoStore] restoreFromLocalStorage skip — déjà ready');
-    return true;
-  }
-  try {
-    const encPriv = localStorage.getItem('nook_privkey');
-    const encPub = localStorage.getItem('nook_pubkey');
-    const uid = localStorage.getItem('nook_userid');
-    if (encPriv && encPub && uid) {
-      const priv = Uint8Array.from(atob(encPriv), c => c.charCodeAt(0));
-      const pub = Uint8Array.from(atob(encPub), c => c.charCodeAt(0));
-      // X25519 clés font 32 bytes — rejeter données corrompues
-      if (priv.length !== 32 || pub.length !== 32) throw new Error('Clés de taille invalide');
-      _keyPair = { privateKey: priv, publicKey: pub };
-      cryptoStore.userId = uid;
-      cryptoStore.ready = true;
-      console.log('[cryptoStore] Clés restaurées depuis localStorage');
-      return true;
-    }
-  } catch (e) {
-    console.warn('[cryptoStore] Échec restauration localStorage:', e);
-    localStorage.removeItem('nook_privkey');
-    localStorage.removeItem('nook_pubkey');
-    localStorage.removeItem('nook_userid');
-  }
-  return false;
-}
+// Les versions précédentes persistaient la clé privée en base64 dans
+// localStorage/sessionStorage. Ce cache n'est JAMAIS lu ni restauré : la seule
+// source de vérité est IndexedDB (clé privée chiffrée avec le mot de passe).
+// On efface les résidus pour ne pas laisser de clé privée en clair sur disque.
+const LEGACY_PLAINTEXT_KEY_KEYS = ['nook_privkey', 'nook_pubkey', 'nook_userid'] as const;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Restauration depuis sessionStorage (fallback, rapide si disponible)
-// ─────────────────────────────────────────────────────────────────────────────
-export function restoreFromSessionStorage(): boolean {
-  if (typeof sessionStorage === 'undefined') return false;
-  // Garde anti état fantôme : ready=true mais _keyPair=null → on nettoie
-  if (cryptoStore.ready && !_keyPair) {
-    console.warn('[cryptoStore] Ghost ready state detected — resetting');
-    cryptoStore.ready = false;
-    sessionStorage.removeItem('nook_privkey');
-    sessionStorage.removeItem('nook_pubkey');
-    sessionStorage.removeItem('nook_userid');
-  }
-  if (cryptoStore.ready && _keyPair) {
-    console.log('[cryptoStore] restoreFromSessionStorage skip — déjà ready');
-    return true;
-  }
-  try {
-    const encPriv = sessionStorage.getItem('nook_privkey');
-    const encPub = sessionStorage.getItem('nook_pubkey');
-    const uid = sessionStorage.getItem('nook_userid');
-    if (encPriv && encPub && uid) {
-      const priv = Uint8Array.from(atob(encPriv), c => c.charCodeAt(0));
-      const pub = Uint8Array.from(atob(encPub), c => c.charCodeAt(0));
-      // X25519 clés font 32 bytes — rejeter données corrompues
-      if (priv.length !== 32 || pub.length !== 32) throw new Error('Clés de taille invalide');
-      _keyPair = { privateKey: priv, publicKey: pub };
-      cryptoStore.userId = uid;
-      cryptoStore.ready = true;
-      console.log('[cryptoStore] Clés restaurées depuis sessionStorage');
-      return true;
+export function clearLegacyPlaintextKeyCache(): void {
+  if (typeof localStorage === 'undefined') return;
+  let removed = false;
+  for (const key of LEGACY_PLAINTEXT_KEY_KEYS) {
+    if (localStorage.getItem(key) !== null) {
+      localStorage.removeItem(key);
+      removed = true;
     }
-  } catch (e) {
-    console.warn('[cryptoStore] Échec restauration sessionStorage:', e);
-    sessionStorage.removeItem('nook_privkey');
-    sessionStorage.removeItem('nook_pubkey');
-    sessionStorage.removeItem('nook_userid');
+    if (typeof sessionStorage !== 'undefined' && sessionStorage.getItem(key) !== null) {
+      sessionStorage.removeItem(key);
+      removed = true;
+    }
   }
-  return false;
+  if (removed) {
+    console.info('[cryptoStore] Cache clair legacy supprimé (localStorage/sessionStorage)');
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -218,45 +163,18 @@ export async function unlockCrypto(userId: string, password: string): Promise<bo
       cryptoStore.userId = userId;
       cryptoStore.ready  = true;
 
-      // Persister les clés E2EE en sessionStorage (cache rapide)
-      try {
-        sessionStorage.setItem('nook_privkey', btoa(String.fromCharCode(...newKeyPair.privateKey)));
-        sessionStorage.setItem('nook_pubkey', btoa(String.fromCharCode(...newKeyPair.publicKey)));
-        sessionStorage.setItem('nook_userid', userId);
-      } catch (e) {
-        console.warn('[cryptoStore] Impossible de stocker les clés en sessionStorage:', e);
-      }
-      // Persister aussi en localStorage (survit fermeture navigateur)
-      try {
-        localStorage.setItem('nook_privkey', btoa(String.fromCharCode(...newKeyPair.privateKey)));
-        localStorage.setItem('nook_pubkey', btoa(String.fromCharCode(...newKeyPair.publicKey)));
-        localStorage.setItem('nook_userid', userId);
-      } catch (e) {
-        console.warn('[cryptoStore] Impossible de stocker les clés en localStorage:', e);
-      }
-
+      // NOTE : aucune écriture des clés en clair dans localStorage/sessionStorage.
+      // IndexedDB (clé privée chiffrée avec le mot de passe) est la seule
+      // source de vérité pour le rechargement (cf. B2).
       console.info('[cryptoStore] Première paire de clés générée et activée ✓');
       return true;
     }
 
     // kp est garanti non-null ici (chargé depuis IndexedDB)
 
-    // Persister les clés E2EE en sessionStorage (cache rapide)
-    try {
-      sessionStorage.setItem('nook_privkey', btoa(String.fromCharCode(...kp.privateKey)));
-      sessionStorage.setItem('nook_pubkey', btoa(String.fromCharCode(...kp.publicKey)));
-      sessionStorage.setItem('nook_userid', userId);
-    } catch (e) {
-      console.warn('[cryptoStore] sessionStorage:', e);
-    }
-    // Persister aussi en localStorage (survit fermeture navigateur)
-    try {
-      localStorage.setItem('nook_privkey', btoa(String.fromCharCode(...kp.privateKey)));
-      localStorage.setItem('nook_pubkey', btoa(String.fromCharCode(...kp.publicKey)));
-      localStorage.setItem('nook_userid', userId);
-    } catch (e) {
-      console.warn('[cryptoStore] localStorage:', e);
-    }
+    // NOTE : aucune écriture des clés en clair dans localStorage/sessionStorage.
+    // IndexedDB (clé privée chiffrée avec le mot de passe) est la seule
+    // source de vérité pour le rechargement (cf. B2).
 
     // Await public key registration BEFORE activating the store
     // to prevent sending messages with a pubkey not yet on the server
@@ -281,6 +199,7 @@ export async function unlockCrypto(userId: string, password: string): Promise<bo
     migrateKeyStoreToV2(userId).catch(() => {});
 
     console.info('[cryptoStore] unlockCrypto DONE — ready=true', { keyVersion: cryptoStore.currentKeyVersion });
+    return true;
 
   } catch (e: any) {
     // Seules vraies erreurs : mot de passe incorrect ou IndexedDB inaccessible
@@ -332,20 +251,25 @@ export async function resetCrypto(userId: string, password: string): Promise<boo
     // 4. Stocker dans IndexedDB
     await storeKeysInIndexedDB(userId, newKeyPair.publicKey, encryptedPrivKey);
 
-    // 5. Activer le store
+    // 5. Enregistrer la clé publique sur le serveur AVANT d'activer le store
+    //    (pas de `ready` fantôme si l'enregistrement échoue : le client garderait
+    //    des clés non synchronisées et enverrait des messages non déchiffrables)
+    await registerPublicKeyOnServer(newKeyPair.publicKey);
+    console.info('[cryptoStore] Nouvelle clé publique enregistrée sur le serveur ✓');
+
+    // 6. Activer le store seulement maintenant que la clé est persistée ET synchronisée
     _keyPair           = newKeyPair;
     cryptoStore.userId = userId;
     cryptoStore.ready  = true;
-
-    // 6. Enregistrer la nouvelle clé publique sur le serveur
-    // BUG-005 FIX: await pour garantir l'enregistrement avant tout envoi de message
-    await registerPublicKeyOnServer(newKeyPair.publicKey);
-    console.info('[cryptoStore] Nouvelle clé publique enregistrée sur le serveur ✓');
 
     console.info('[cryptoStore] Nouvelle clé E2EE générée et activée ✓');
     return true;
 
   } catch (e: any) {
+    // Aucun ready fantôme en cas d'échec : on garantit l'état inactif.
+    cryptoStore.ready  = false;
+    cryptoStore.userId = null;
+    _keyPair           = null;
     const msg = e?.message ?? String(e);
     cryptoStore.error = 'Échec de la régénération des clés : ' + msg;
     console.error('[cryptoStore] resetCrypto:', e);

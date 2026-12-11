@@ -64,6 +64,8 @@ export interface ChatState {
   participants: Map<string, Participant[]>;
   /** WebSocket round-trip latency in ms (null = not measured) */
   latencyMs: number | null;
+  /** Avertissement persistant E2EE (envoi/modifié bloqué ou échec de chiffrement) */
+  e2eeWarning: string | null;
 }
 
 export interface Participant {
@@ -79,7 +81,7 @@ export interface Participant {
 
 import { writable, get } from 'svelte/store';
 import { callManager } from '$lib/webrtc-calls.svelte.ts';
-import { cryptoStore, decryptMessage, hasKeys } from '$lib/cryptoStore.svelte';
+import { cryptoStore, decryptMessage, encryptMessage, hasKeys } from '$lib/cryptoStore.svelte';
 
 // Svelte writable store for messages — proper cross-file reactivity
 export const messagesStore = writable<ChatMessage[]>([]);
@@ -99,7 +101,16 @@ const _optimisticPlaintext = new Map<string, { content: string; encrypted: boole
 
 async function _decryptAllIfReady(): Promise<void> {
   console.log('[Chat] _decryptAllIfReady called, cryptoStore.ready=', cryptoStore.ready, 'hasKeys=', hasKeys(), '_messagesReloaded=', _messagesReloaded);
-  if (!cryptoStore.ready || !hasKeys()) { console.log('[Chat] cryptoStore not ready or no keys, returning'); return; }
+  // B1/W1 : quand le déverrouillage E2EE réussit, l'avertissement d'envoi
+  // bloqué n'est plus valide. On ne l'efface que sur la transition
+  // not-ready → ready (un échec de chiffrement sur une ready réelle reste affiché).
+  const wasReady = _wasCryptoReady;
+  const readyNow = cryptoStore.ready && hasKeys();
+  _wasCryptoReady = readyNow;
+  if (readyNow && !wasReady) {
+    chatStore.e2eeWarning = null;
+  }
+  if (!readyNow) { console.log('[Chat] cryptoStore not ready or no keys, returning'); return; }
 
   // Clear failed decrypt IDs on crypto ready — allows retry of previously failed messages
   if (_FAILED_DECRYPT_IDS.size > 0) {
@@ -203,6 +214,7 @@ export function initCryptoListener(): void {
 // Other state as $state (less critical for cross-file reactivity)
 export const chatStore = $state<Omit<ChatState, 'messages'>>({
   connectionError: null,
+  e2eeWarning: null,
   showEmojiPicker: false,
   hasMore: false,
   loadingMore: false,
@@ -355,9 +367,77 @@ function _handleWsMessage(msg: Record<string, unknown>): void {
 
   if (type === 'message_edited') {
     const id      = msg.message_id as string;
-    const content = msg.content as string;
+    const convId  = msg.conversation_id as string;
+    const encrypted = msg.encrypted as boolean;
+    const ciphertext = msg.content as string;
+    const nonce = (msg.nonce as string | null) ?? null;
+    const groupKeyVersion = (msg.group_key_version as number | null) ?? null;
+    const senderKeyVersion = (msg.sender_key_version as number | null) ?? null;
     const editedAt = msg.edited_at as number;
-    messagesStore.update(msgs => msgs.map(m => m.id === id ? { ...m, content, edited_at: editedAt } : m));
+
+    const apply = (plaintext: string) => {
+      messagesStore.update(msgs => msgs.map(m => m.id === id ? {
+        ...m,
+        content: plaintext,
+        encrypted: false,
+        nonce,
+        group_key_version: groupKeyVersion,
+        sender_key_version: senderKeyVersion,
+        edited_at: editedAt,
+      } : m));
+    };
+
+    // Le message doit exister dans la conversation ouverte (sinon on ignore :
+    // un édition d'une autre conversation ne doit pas apparaître ici).
+    const idx = get(messagesStore).findIndex(m => m.id === id);
+    if (idx === -1) return;
+
+    if (!encrypted) {
+      apply(ciphertext);
+      return;
+    }
+
+    const current = get(messagesStore)[idx];
+    if (cryptoStore.ready && hasKeys() && nonce) {
+      // Traitement asynchrone (déchiffrement) : on n'attend pas dans le handler WS synchrone.
+      void (async () => {
+        try {
+          const plaintext = await decryptMessage({
+            messageId: id,
+            conversationId: convId,
+            ciphertext,
+            nonce,
+            senderPubkeyB64: current.sender_public_key || '',
+            senderKeyVersion: senderKeyVersion ?? undefined,
+            groupKeyVersion: groupKeyVersion ?? undefined,
+          });
+          apply(plaintext);
+        } catch (e) {
+          // On met à jour les enveloppes mais on garde l'affichage courant :
+          // _decryptAllIfReady retentera si le message reste marqué chiffré.
+          console.warn('[WS] Échec déchiffrement du message édité', id, e);
+          messagesStore.update(msgs => msgs.map(m => m.id === id ? {
+            ...m,
+            nonce,
+            group_key_version: groupKeyVersion,
+            sender_key_version: senderKeyVersion,
+            edited_at: editedAt,
+          } : m));
+        }
+      })();
+    } else {
+      // Crypto non prêt : on expose le message comme chiffré avec les NOUVELLES
+      // enveloppes, pour que _decryptAllIfReady le déchiffre au prochain passage.
+      messagesStore.update(msgs => msgs.map(m => m.id === id ? {
+        ...m,
+        content: '🔒 Message chiffré (clé indisponible)',
+        encrypted: true,
+        nonce,
+        group_key_version: groupKeyVersion,
+        sender_key_version: senderKeyVersion,
+        edited_at: editedAt,
+      } : m));
+    }
     return;
   }
 
@@ -694,6 +774,23 @@ export async function loadMoreMessages(conversationId: string): Promise<void> {
 // 8️⃣ API — sendMessage
 // -----------------------------------------------------------------
 
+/** Construit le body chiffré (format group V2 ou format legacy par destinataire). */
+function buildEncryptedBody(
+  enc: Awaited<ReturnType<typeof encryptMessage>>,
+  replyToId?: string | null
+): Record<string, unknown> {
+  let body: Record<string, unknown>;
+  if ('group_key_version' in enc) {
+    // Format nouveau : clé de groupe (default_global)
+    body = { content: enc.ciphertext, encrypted: true, nonce: enc.nonce, group_key_version: enc.group_key_version };
+  } else {
+    // Format ancien : encrypted_keys (DMs, groupes normaux)
+    body = { content: enc.ciphertext, encrypted: true, nonce: enc.nonce, encrypted_keys: enc.encryptedKeys };
+  }
+  if (replyToId) body.reply_to_id = replyToId;
+  return body;
+}
+
 export async function sendMessage(
   content: string,
   conversationId: string,
@@ -701,27 +798,28 @@ export async function sendMessage(
 ): Promise<ChatMessage | null> {
   if (!content.trim()) return null;
   try {
-    const { cryptoStore: cs, encryptMessage } = await import('$lib/cryptoStore.svelte');
+    // B1/W1 : AUCUN fallback en clair. Sans clés déverrouillées (E2EE
+    // indisponible) ou si le chiffrement échoue, on bloque et on alerte.
+    if (!cryptoStore.ready || !hasKeys()) {
+      chatStore.e2eeWarning =
+        'Chiffrement de bout en bout indisponible — message non envoyé. ' +
+        'Vérifiez le mot de passe de déverrouillage E2EE (reload) ou le chargement de libsodium.';
+      console.warn('[Chat] sendMessage bloqué: cryptoStore not ready', cryptoStore.error);
+      return null;
+    }
     let body: Record<string, unknown>;
-    if (cs.ready) {
-      try {
-        const enc = await encryptMessage(content.trim(), conversationId);
-        if ('group_key_version' in enc) {
-          // Format nouveau : group key (default_global)
-          body = { content: enc.ciphertext, encrypted: true, nonce: enc.nonce, group_key_version: enc.group_key_version };
-        } else {
-          // Format ancien : encrypted_keys (DMs, groupes normaux)
-          body = { content: enc.ciphertext, encrypted: true, nonce: enc.nonce, encrypted_keys: enc.encryptedKeys };
-        }
-      } catch {
-        body = { content: content.trim(), encrypted: false };
-      }
-    } else {
-      body = { content: content.trim(), encrypted: false };
+    try {
+      const enc = await encryptMessage(content.trim(), conversationId);
+      body = buildEncryptedBody(enc, replyToId);
+    } catch (err) {
+      chatStore.e2eeWarning =
+        'Échec du chiffrement du message — message non envoyé. ' +
+        (err instanceof Error ? err.message : String(err));
+      console.error('[Chat] sendMessage: échec du chiffrement', err);
+      return null;
     }
-    if (replyToId) {
-      body.reply_to_id = replyToId;
-    }
+    // Chiffrement réussi : l'avertissement éventuel n'est plus pertinent.
+    chatStore.e2eeWarning = null;
     const res = await fetch(`/api/conversations/${conversationId}/messages`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       credentials: 'include', body: JSON.stringify(body),
@@ -760,22 +858,53 @@ export async function sendMessage(
 export async function editMessage(msgId: string, convId: string, newContent: string): Promise<boolean> {
   console.log('[editMessage] PATCH', convId, msgId, 'preview:', newContent.substring(0, 50));
   try {
+    // B1/W1 : pas de fallback en clair, y compris pour la modification.
+    if (!cryptoStore.ready || !hasKeys()) {
+      chatStore.e2eeWarning =
+        'Chiffrement de bout en bout indisponible — modification non enregistrée. ' +
+        'Vérifiez le mot de passe de déverrouillage E2EE (reload) ou le chargement de libsodium.';
+      console.warn('[editMessage] bloqué: cryptoStore not ready', cryptoStore.error);
+      return false;
+    }
     let body: Record<string, unknown>;
-    if (cryptoStore.ready) {
-      try {
-        const { encryptMessage } = await import('$lib/cryptoStore.svelte');
-        const enc = await encryptMessage(newContent.trim(), convId);
-        body = { content: enc.ciphertext, encrypted: true, nonce: enc.nonce, encrypted_keys: enc.encryptedKeys };
-      } catch { body = { content: newContent.trim(), encrypted: false }; }
-    } else { body = { content: newContent.trim(), encrypted: false }; }
+    try {
+      const enc = await encryptMessage(newContent.trim(), convId);
+      body = buildEncryptedBody(enc);
+    } catch (err) {
+      chatStore.e2eeWarning =
+        'Échec du chiffrement de la modification — modification non enregistrée. ' +
+        (err instanceof Error ? err.message : String(err));
+      console.error('[editMessage] échec du chiffrement', err);
+      return false;
+    }
+    chatStore.e2eeWarning = null;
     const res = await fetch(`/api/conversations/${convId}/messages/${msgId}`, {
       method: 'PATCH', headers: { 'Content-Type': 'application/json' },
       credentials: 'include', body: JSON.stringify(body),
     });
-    if (!res.ok) return false;
-    // Optimistic local update (WS will confirm or overwrite)
-    const editedAt = Math.floor(Date.now() / 1000);
-    messagesStore.update(msgs => msgs.map(m => m.id === msgId ? { ...m, content: newContent, edited_at: editedAt } : m));
+    if (!res.ok) {
+      // On conserve le brouillon côté composant (submitEdit n'annule pas en cas d'échec)
+      // et on affiche l'erreur serveur plutôt qu'un échec silencieux.
+      let detail = '';
+      try {
+        const errBody = await res.json() as { error?: string };
+        if (errBody?.error) detail = ` — ${errBody.error}`;
+      } catch { /* réponse non JSON */ }
+      chatStore.e2eeWarning = `Échec de la modification (HTTP ${res.status})${detail}. Modification non enregistrée.`;
+      console.error('[editMessage] échec PATCH', res.status, detail);
+      return false;
+    }
+    // Le serveur renvoie le message mis à jour (ciphertext + nonce + versions) :
+    // on fusionne les métadonnées d'enveloppe et on garde le clair saisi localement.
+    const updated = await res.json().catch(() => null) as Partial<ChatMessage> | null;
+    if (updated && updated.id) {
+      messagesStore.update(msgs => msgs.map(m => m.id === msgId ? {
+        ...m,
+        ...updated,
+        content: newContent.trim(),
+        encrypted: false,
+      } : m));
+    }
     return true;
   } catch { return false; }
 }

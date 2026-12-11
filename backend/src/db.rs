@@ -437,8 +437,8 @@ pub async fn send_message(
 
     sqlx::query(
         "INSERT INTO messages
-            (id, conversation_id, sender_id, content, encrypted, nonce, timestamp, created_at, message_type, reply_to_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (id, conversation_id, sender_id, content, encrypted, nonce, group_key_version, timestamp, created_at, message_type, reply_to_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&conversation_id)
@@ -446,6 +446,7 @@ pub async fn send_message(
     .bind(&req.content)
     .bind(req.encrypted)
     .bind(&req.nonce)
+    .bind(req.group_key_version)
     .bind(now)
     .bind(now)
     .bind("text")
@@ -670,11 +671,53 @@ pub async fn get_group_key_version(
     }
 }
 
+// Diffuse un événement `message_edited` (chiffré ou en clair) à tous les participants connectés.
+// Le payload inclut l'ensemble des champs d'enveloppe pour que les autres clients
+// remplacent bien le ciphertext ET le nonce / version de clé (sinon ils déchiffrent l'ancien).
+async fn broadcast_message_edited(
+    state: &Arc<crate::SharedState>,
+    conv_id: &str,
+    ws: serde_json::Value,
+) {
+    let participant_ids: Vec<(String,)> = sqlx::query_as(
+        "SELECT user_id FROM conversation_participants WHERE conversation_id = ?",
+    )
+    .bind(conv_id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    let guard = state.webrtc_state.user_senders.lock().await;
+    for (user_id,) in &participant_ids {
+        if let Some(txs) = guard.get(user_id) {
+            for tx in txs.values() {
+                let _ = tx.send(ws.to_string());
+            }
+        }
+    }
+}
+
 // ── PATCH /api/conversations/{conv_id}/messages/{msg_id} ────────────────────
 // Seul l'expéditeur peut éditer son propre message (max 4000 chars).
 #[derive(Debug, serde::Deserialize)]
 pub struct EditMessageRequest {
     pub content: String,
+    /// true si le contenu est chiffré (format V2 groupe ou enveloppes par destinataire),
+    /// false si le message est en clair. Obligatoire : sans ce drapeau, on ne peut pas
+    /// savoir quelles enveloppes/nonce remplacer (évite d'écrire un ciphertext sans nonce).
+    #[serde(default)]
+    pub encrypted: Option<bool>,
+    /// Nonce XSalsa20 base64 (24 bytes) — obligatoire si encrypted = true
+    #[serde(default)]
+    pub nonce: Option<String>,
+    /// Clés de session chiffrées par destinataire (format legacy)
+    #[serde(default)]
+    pub encrypted_keys: std::collections::HashMap<String, String>,
+    /// Version de la clé de l'expéditeur (DT-05), stockée dans message_keys
+    #[serde(default)]
+    pub sender_key_version: Option<i32>,
+    /// Version de la clé de groupe (format V2 default_global)
+    #[serde(default)]
+    pub group_key_version: Option<i32>,
 }
 
 pub async fn edit_message(
@@ -692,7 +735,7 @@ pub async fn edit_message(
     }
 
     #[derive(sqlx::FromRow)]
-    struct MsgMeta { sender_id: String }
+struct MsgMeta { sender_id: String }
 
     let meta = match sqlx::query_as::<_, MsgMeta>(
         "SELECT sender_id FROM messages WHERE id = ? AND conversation_id = ?"
@@ -709,29 +752,109 @@ pub async fn edit_message(
     }
 
     let now = chrono::Utc::now().timestamp();
-    if sqlx::query("UPDATE messages SET content = ?, edited_at = ? WHERE id = ?")
-        .bind(&content).bind(now).bind(&msg_id)
-        .execute(&state.db).await.is_err() {
+
+    // Normalisation du format d'édition.
+    // `encrypted` est obligatoire : sans lui, on ne peut pas savoir si `content` est un
+    // ciphertext (à associer à un nonce + enveloppes/group key) ou du clair, ni quelles
+    // enveloppes remplacer — écrire un ciphertext sans nonce rendrait le message illisible.
+    let encrypted = match req.encrypted {
+        Some(v) => v,
+        None => return (StatusCode::BAD_REQUEST, Json(json!({
+            "error": "Champ `encrypted` requis (true = message chiffré, false = en clair)"
+        }))).into_response(),
+    };
+
+    let (nonce, encrypted_keys, sender_key_version, group_key_version) = if encrypted {
+        let nonce = match req.nonce.clone() {
+            Some(n) if !n.is_empty() => n,
+            _ => return (StatusCode::BAD_REQUEST, Json(json!({
+                "error": "Nonce manquant — modification non enregistrée"
+            }))).into_response(),
+        };
+        if req.group_key_version.is_none() && req.encrypted_keys.is_empty() {
+            return (StatusCode::BAD_REQUEST, Json(json!({
+                "error": "Enveloppes de clé manquantes — modification non enregistrée (format V2 groupe ou legacy requis)"
+            }))).into_response();
+        }
+        (Some(nonce), req.encrypted_keys.clone(), req.sender_key_version.unwrap_or(1), req.group_key_version)
+    } else {
+        // Message en clair : plus de nonce, de version de groupe ni d'enveloppes.
+        (None, std::collections::HashMap::new(), 1i32, None)
+    };
+
+    // Mise à jour atomique du contenu + des métadonnées de chiffrement.
+    // `content` est le ciphertext quand `encrypted = true` (jamais le clair en base pour un message chiffré).
+    if sqlx::query(
+        "UPDATE messages
+            SET content = ?, nonce = ?, encrypted = ?, group_key_version = ?, edited_at = ?
+          WHERE id = ?",
+    )
+    .bind(&content)
+    .bind(if encrypted { nonce.as_deref() } else { None })
+    .bind(encrypted)
+    .bind(if encrypted { group_key_version } else { None })
+    .bind(now)
+    .bind(&msg_id)
+    .execute(&state.db)
+    .await
+    .is_err()
+    {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Erreur DB"}))).into_response();
     }
 
-    {
-        let ws = serde_json::json!({"type": "message_edited", "conversation_id": conv_id, "message_id": msg_id, "content": content, "edited_at": now});
-        let participant_ids: Vec<(String,)> = sqlx::query_as(
-            "SELECT user_id FROM conversation_participants WHERE conversation_id = ?"
-        ).bind(&conv_id).fetch_all(&state.db).await.unwrap_or_default();
-        let guard = state.webrtc_state.user_senders.lock().await;
-        for (user_id,) in &participant_ids {
-            if let Some(txs) = guard.get(user_id) {
-                for tx in txs.values() {
-                    let _ = tx.send(ws.to_string());
-                }
-            }
+    // Les enveloppes de session chiffrées sont liées au ciphertext : après une
+    // re-chiffrement, les anciennes sont invalides. On les remplace intégralement.
+    // (En format V2 groupe, il n'y a pas d'enveloppes par destinataire : on nettoie
+    // simplement les éventuelles résiduelles d'un format legacy antérieur.)
+    sqlx::query("DELETE FROM message_keys WHERE message_id = ?")
+        .bind(&msg_id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, msg_id = %msg_id, "Édition: échec du nettoyage des enveloppes");
+        })
+        .ok();
+
+    if encrypted && !encrypted_keys.is_empty() {
+        if let Err(e) = crate::e2ee::store_message_keys(
+            &state.db,
+            &msg_id,
+            &encrypted_keys,
+            sender_key_version,
+        )
+        .await
+        {
+            tracing::error!(error = %e, msg_id = %msg_id, "Édition: échec stockage des enveloppes");
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Erreur DB (enveloppes)"}))).into_response();
         }
     }
 
-    tracing::info!(msg_id = %msg_id, user_id = %user.id, "Message édité");
-    Json(json!({"success": true, "content": content, "edited_at": now})).into_response()
+    // WS : les autres clients (et l'expéditeur) reçoivent le NOUVEAU ciphertext
+    // avec son nonce et sa version de clé, pas l'ancien.
+    let ws = json!({
+        "type": "message_edited",
+        "conversation_id": conv_id,
+        "message_id": msg_id,
+        "content": content,
+        "encrypted": encrypted,
+        "nonce": nonce,
+        "group_key_version": group_key_version,
+        "sender_key_version": sender_key_version,
+        "edited_at": now,
+    });
+    broadcast_message_edited(&state, &conv_id, ws).await;
+
+    tracing::info!(msg_id = %msg_id, user_id = %user.id, encrypted = encrypted, "Message édité");
+    Json(json!({
+        "success": true,
+        "id": msg_id,
+        "content": content,
+        "encrypted": encrypted,
+        "nonce": nonce,
+        "group_key_version": group_key_version,
+        "sender_key_version": sender_key_version,
+        "edited_at": now,
+    })).into_response()
 }
 
 // ── DELETE /api/conversations/{conv_id}/messages/{msg_id} ──────────────────

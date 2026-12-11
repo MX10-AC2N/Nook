@@ -267,6 +267,19 @@ const IDB_NAME    = 'NookCrypto';
 const IDB_VERSION = 2;  // v2: key archive support
 const IDB_STORE   = 'keys';
 
+/**
+ * IndexedDB est la SEULE source de vérité pour les clés (B2).
+ * Si le stockage est indisponible (mode privé, navigation restreinte, quota),
+ * on échoue explicitement plutôt que de continuer sans persistance : un `ready`
+ * sans clés persistées serait un ready fantôme et un nouveau message pourrait
+ * être chiffré avec une clé que le serveur/ne pourra pas retrouver.
+ */
+function assertIndexedDBAvailable(): void {
+  if (typeof indexedDB === 'undefined') {
+    throw new Error('[crypto] IndexedDB indisponible (mode privé ou stockage bloqué) — clés E2EE non persistantes.');
+  }
+}
+
 function openCryptoStore(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(IDB_NAME, IDB_VERSION);
@@ -297,7 +310,7 @@ export async function storeKeysInIndexedDB(
   publicKey:           Uint8Array,
   encryptedPrivKeyB64: string
 ): Promise<void> {
-  if (typeof indexedDB === 'undefined') return;
+  assertIndexedDBAvailable();
   const na = await ensureSodium();
   const db = await openCryptoStore();
 
@@ -332,7 +345,7 @@ export async function loadKeysFromIndexedDB(
   userId:   string,
   password: string
 ): Promise<KeyPair | null> {
-  if (typeof indexedDB === 'undefined') return null;
+  assertIndexedDBAvailable();
   const na = await ensureSodium();
 
   const db = await openCryptoStore();
@@ -368,7 +381,7 @@ export async function loadKeysFromIndexedDB(
  * Vérifie si des clés sont stockées pour cet utilisateur (sans les déchiffrer).
  */
 export async function hasStoredKeys(userId: string): Promise<boolean> {
-  if (typeof indexedDB === 'undefined') return false;
+  assertIndexedDBAvailable();
   const db = await openCryptoStore();
   const record = await new Promise<StoredKeys | undefined>((resolve, reject) => {
     const tx    = db.transaction(IDB_STORE, 'readonly');
@@ -384,7 +397,7 @@ export async function hasStoredKeys(userId: string): Promise<boolean> {
  * Supprime les clés d'un utilisateur (logout complet ou réinitialisation).
  */
 export async function clearStoredKeys(userId: string): Promise<void> {
-  if (typeof indexedDB === 'undefined') return;
+  assertIndexedDBAvailable();
   const db = await openCryptoStore();
   await new Promise<void>((resolve, reject) => {
     const tx    = db.transaction(IDB_STORE, 'readwrite');
@@ -404,7 +417,7 @@ export async function clearStoredKeys(userId: string): Promise<void> {
  * Retourne 1 par défaut si le store est en format V1.
  */
 export async function getCurrentKeyVersion(userId: string): Promise<number> {
-  if (typeof indexedDB === 'undefined') return 1;
+  assertIndexedDBAvailable();
   const db = await openCryptoStore();
   const record = await new Promise<any | undefined>((resolve, reject) => {
     const tx    = db.transaction(IDB_STORE, 'readonly');
@@ -432,7 +445,7 @@ export async function saveKeyRotation(
   oldPublicKeyB64: string | null,
   newVersion:      number
 ): Promise<void> {
-  if (typeof indexedDB === 'undefined') return;
+  assertIndexedDBAvailable();
   const na = await ensureSodium();
   const db = await openCryptoStore();
 
@@ -481,7 +494,7 @@ export async function saveKeyRotation(
  * Retourne la liste des clés archivées (sans la clé privée déchiffrée).
  */
 export async function getKeyHistoryFromStore(userId: string): Promise<ArchivedKeyEntry[]> {
-  if (typeof indexedDB === 'undefined') return [];
+  assertIndexedDBAvailable();
   const db = await openCryptoStore();
   const record = await new Promise<StoredKeysV2 | undefined>((resolve, reject) => {
     const tx    = db.transaction(IDB_STORE, 'readonly');
@@ -503,7 +516,15 @@ export async function getArchivedPrivateKey(
   version:  number,
   password: string
 ): Promise<Uint8Array | null> {
-  const history = await getKeyHistoryFromStore(userId);
+  let history: ArchivedKeyEntry[];
+  try {
+    history = await getKeyHistoryFromStore(userId);
+  } catch (e) {
+    // IndexedDB indisponible : pas d'archive locale, mais le serveur peut
+    // fournir la clé archivée (déjà géré par archivedKeyLookup dans decryptMessage).
+    console.warn('[crypto] Archive locale indisponible, repli serveur:', e);
+    return null;
+  }
   const entry = history.find(e => e.version === version);
   if (!entry) return null;
   try {
@@ -518,7 +539,7 @@ export async function getArchivedPrivateKey(
  * Migre un store V1 vers V2 (ajoute currentVersion=1, keyHistory=[], passwordSalt).
  */
 export async function migrateKeyStoreToV2(userId: string): Promise<void> {
-  if (typeof indexedDB === 'undefined') return;
+  assertIndexedDBAvailable();
   const na = await ensureSodium();
   const db = await openCryptoStore();
 

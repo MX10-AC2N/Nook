@@ -4,17 +4,14 @@
   import { authStore } from '$lib/authStore.svelte.js';
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
-  import { initCryptoSystem } from '$lib/crypto';
-  import { sodiumState, waitForSodium } from '$lib/sodium.svelte.js';
-  import { cryptoStore, unlockCrypto, hasKeys, restoreFromLocalStorage, restoreFromSessionStorage } from '$lib/cryptoStore.svelte';
+  import { sodiumState } from '$lib/sodium.svelte.js';
+  import { cryptoStore, unlockCrypto, clearLegacyPlaintextKeyCache } from '$lib/cryptoStore.svelte';
   import { chatStore } from '$lib/chatStore.svelte.ts';
 
   let { children } = $props();
   let showMenu        = $state(false);
   let appError        = $state<string | null>(null);
   let loading         = $state(true);
-  let cryptoInitialized = $state(false);
-  let cryptoError     = $state<string | null>(null);
   let menuElement     = $state<HTMLElement | undefined>(undefined);
   import { focusTrap } from '$lib/actions/focusTrap';
   import NotificationToast from '$lib/components/NotificationToast.svelte';
@@ -54,14 +51,17 @@
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem('nook_crypto_key');
     }
+    // Effacer aussi les éventuels caches de clé en clair résiduels (migrations)
+    clearLegacyPlaintextKeyCache();
     authStore.logout();
     closeMenu();
     goto('/login');
   }
 
-  // Guard sur `loading` UNIQUEMENT — ne pas bloquer sur cryptoInitialized.
-  // Si la crypto échoue (IndexedDB absent en CI / Chromium headless),
-  // l'app reste accessible en mode dégradé. Bloquer ici casserait tous les E2E.
+  // Guard sur `loading` UNIQUEMENT — ne pas bloquer sur l'état crypto.
+  // La crypto est chargée paresseusement (DT-01) à la première opération
+  // E2EE ; si elle échoue, l'app reste accessible en mode dégradé.
+  // Bloquer ici casserait tous les E2E.
   $effect(() => {
     if (loading) return;
 
@@ -133,99 +133,60 @@
     initThemeGlobal();
 
     // ─────────────────────────────────────────────────────────────────────
-    // ARCHITECTURE : sodium en fire-and-forget, authStore.init() en priorité
+    // DT-01 : libsodium N'EST PAS chargé ici.
     //
-    // PROBLÈME PRÉCÉDENT (Bug R37) :
-    //   await waitForSodium()   ← bloquait ici (938kB WASM, >20s en CI headless)
-    //   await initCryptoSystem()
-    //   await authStore.init()
-    //   loading = false          ← trop tard → #username jamais visible → 75/75 timeouts
+    // Le layout global est monté sur CHAQUE page (chess, calendar, polls,
+    // help, settings…). Y lancer waitForSodium() téléchargeait le chunk
+    // WASM (~938 kB) partout, alors qu'il n'est nécessaire que pour le
+    // chat / E2EE.
     //
-    // SOLUTION :
-    //   Sodium n'est PAS nécessaire pour afficher la page de login ni vérifier
-    //   la session (authStore.init = fetch /api/auth/me).
-    //   On lance sodium en arrière-plan sans bloquer, puis on fait authStore.init()
-    //   immédiatement → loading = false dès que la session est vérifiée (~100ms).
-    //   La crypto s'active via unlockCrypto avec le mot de passe (source de vérité = IndexedDB).
+    // Chargement paresseux : ensureSodium() (crypto.ts / e2ee.ts) déclenche
+    // le dynamic import à la première opération crypto réelle (unlock,
+    // déchiffrement, chiffrement d'un message). La route /chat peut aussi
+    // précharger en arrière-plan via preloadSodium() (chat/+layout.svelte).
     // ─────────────────────────────────────────────────────────────────────
-
-    // Lance sodium en arrière-plan — ne PAS await ici
-    waitForSodium()
-      .then(() => initCryptoSystem())
-      .then((ok) => {
-        cryptoInitialized = ok;
-        if (!ok) {
-          cryptoError = 'Système de chiffrement indisponible — mode dégradé activé';
-          console.warn('[layout] Crypto init failed — running in degraded mode (E2EE off)');
-        }
-      })
-      .catch((err) => {
-        // Sodium peut échouer en CI headless (WASM non supporté) → mode dégradé non-bloquant
-        cryptoError = 'Système de chiffrement indisponible — mode dégradé activé';
-        console.warn('[layout] waitForSodium/initCrypto error (non-bloquant) :', err);
-      });
 
     // Vérification de session : c'est ça qui détermine si on est connecté ou non
     // C'est la SEULE chose qui doit bloquer l'affichage
     try {
       await authStore.init();
 
-      // Au reload: si authentifié, débloquer E2EE avec le mot de passe (localStorage)
-      // Stratégie : essayer d'abord restoreFromLocalStorage (rapide, clés en localStorage),
-      // puis unlockCrypto (charge depuis IndexedDB, source de vérité).
-      // On ne fait PLUS confiance à restoreFromSessionStorage() seul qui restaurait
-      // des clés brutes potentiellement obsolètes (problème "clé indisponible" au refresh).
-      // Maintenant on l'utilise comme fallback rapide pendant qu'unlockCrypto s'exécute.
+      // Au reload: si authentifié, débloquer E2EE avec le mot de passe (localStorage).
+      // B2 : uniquement IndexedDB chiffré + mot de passe via unlockCrypto().
+      // Aucun restoreFromLocalStorage/SessionStorage (clés en clair supprimées) :
+      // si le mot de passe est absent ou l'unlock échoue, cryptoStore reste !ready
+      // et l'envoi est bloqué avec avertissement (mode dégradé explicite).
+      // O4 : le WASM libsodium est chargé ici (dans unlockCrypto) avant loading=false,
+      // car il est nécessaire pour déchiffrer la clé privée depuis IndexedDB.
       if (authStore.isAuthenticated) {
         try {
           console.log('[layout] authStore.user.id:', authStore.user?.id);
+          // B2 : on efface les éventuels caches de clé en clair résiduels
+          // (migrations anciennes) avant tout déverrouillage.
+          clearLegacyPlaintextKeyCache();
           const sessionKey = typeof localStorage !== 'undefined'
             ? (localStorage.getItem('nook_crypto_key') || sessionStorage.getItem('nook_crypto_key'))
             : null;
           console.log('[layout] sessionKey:', sessionKey ? 'SET' : 'NULL');
           if (sessionKey && authStore.user?.id) {
-            // Attendre que libsodium soit prêt AVANT unlockCrypto
-            const { waitForSodium } = await import('$lib/sodium.svelte.js');
-            console.log('[layout] sodium module imported');
-            await waitForSodium();
-            console.log('[layout] waitForSodium done, calling unlockCrypto...');
+            // DT-01 : pas de waitForSodium() explicite ici — unlockCrypto
+            // → loadKeysFromIndexedDB() → ensureSodium() (crypto.ts)
+            // déclenche le dynamic import de libsodium au moment du besoin.
             const result = await unlockCrypto(authStore.user.id, sessionKey);
             console.log('[layout] unlockCrypto result:', result);
             if (!result) {
-              // unlockCrypto a échoué — essayer restoreFromLocalStorage puis sessionStorage comme fallback
-              console.warn('[layout] unlockCrypto failed, trying restoreFromLocalStorage fallback');
-              const restored = restoreFromLocalStorage();
-              console.log('[layout] restoreFromLocalStorage result:', restored);
-              if (!restored) {
-                console.warn('[layout] restoreFromLocalStorage also failed, trying sessionStorage');
-                const restored2 = restoreFromSessionStorage();
-                console.log('[layout] restoreFromSessionStorage result:', restored2);
-              }
+              // B1/B2 : AUCUN fallback en clair. cryptoStore reste !ready et
+              // cryptoStore.error explique pourquoi (mot de passe/IndexedDB).
+              console.warn('[layout] unlockCrypto échoué — E2EE indisponible, envoi bloqué (pas de fallback en clair)');
             }
           } else {
-            // sessionKey ou user.id manquant — essayer restoreFromLocalStorage quand même
-            // (les clés peuvent être en localStorage même sans sessionKey/password)
-            console.warn('[layout] nook_crypto_key not in localStorage/sessionStorage or user.id missing — trying restoreFromLocalStorage fallback');
-            const restored = restoreFromLocalStorage();
-            console.log('[layout] restoreFromLocalStorage result:', restored);
-            if (!restored) {
-              const restored2 = restoreFromSessionStorage();
-              console.log('[layout] restoreFromSessionStorage result:', restored2);
-            }
+            // Aucun mot de passe crypto disponible (ou user.id manquant) :
+            // on ne restaure rien en clair. E2EE reste indisponible jusqu'au
+            // prochain login/unlock explicite avec mot de passe.
+            console.warn('[layout] mot de passe crypto absent ou user.id manquant — E2EE non déverrouillé (aucun fallback en clair)');
           }
         } catch (e) {
           console.warn('[layout] Crypto unlock au reload échoué:', e);
-          // Fallback : essayer restoreFromLocalStorage puis sessionStorage
-          try {
-            const restored = restoreFromLocalStorage();
-            console.log('[layout] restoreFromLocalStorage fallback result:', restored);
-            if (!restored) {
-              const restored2 = restoreFromSessionStorage();
-              console.log('[layout] restoreFromSessionStorage fallback result:', restored2);
-            }
-          } catch (e2) {
-            console.warn('[layout] restoreFromSessionStorage fallback also failed:', e2);
-          }
         }
       }
     } catch (err) {
@@ -233,7 +194,6 @@
       appError = 'Impossible de vérifier votre session. Réessayez.';
     } finally {
       // loading = false dès que authStore.init() est terminé (~100ms réseau local)
-      // Sodium continue en arrière-plan — cryptoError se mettra à jour quand il finit
       loading = false;
     }
   });
@@ -258,9 +218,6 @@
         {#if sodiumState.error}
           <p class="detail-item">• Libsodium : {sodiumState.error}</p>
         {/if}
-        {#if cryptoError}
-          <p class="detail-item">• Cryptographie : {cryptoError}</p>
-        {/if}
       </div>
       <button onclick={() => window.location.reload()} class="retry-button">
         🔄 Recharger l'application
@@ -271,9 +228,13 @@
 {:else}
   <a href="#main-content" class="skip-link">Aller au contenu</a>
 
-  {#if cryptoError && authStore.isAuthenticated && !cryptoStore.ready && !$page.url.pathname.startsWith('/login') && !$page.url.pathname.startsWith('/invite') && !$page.url.pathname.startsWith('/register')}
+  {#if authStore.isAuthenticated
+      && !$page.url.pathname.startsWith('/login')
+      && !$page.url.pathname.startsWith('/invite')
+      && !$page.url.pathname.startsWith('/register')
+      && (!cryptoStore.ready || !!cryptoStore.error || !!sodiumState.error)}
     <div class="crypto-warning-banner" role="alert">
-      ⚠️ Chiffrement de bout en bout indisponible — messages envoyés en clair.
+      ⚠️ Chiffrement de bout en bout indisponible — l'envoi de messages est bloqué.
     </div>
   {/if}
 

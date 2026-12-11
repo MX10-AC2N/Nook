@@ -778,10 +778,7 @@
     sending = true;
     const content = newMessage;
     const replyToId = replyingToMsg?.id ?? null;
-    newMessage = '';
-    replyingToMsg = null;
-    chatStore.showEmojiPicker = false;
-    
+
     // Reset textarea height
     const textarea = document.querySelector('.message-input') as HTMLTextAreaElement;
     if (textarea) {
@@ -790,9 +787,17 @@
     }
 
     try {
-      await sendMessage(content, activeConvId, replyToId);
-      // Scroller vers le haut pour voir le nouveau message
-      if (chatContainer) chatContainer.scrollTop = 0;
+      const sent = await sendMessage(content, activeConvId, replyToId);
+      if (sent) {
+        // Succès : on vide le champ. Si null (E2EE indisponible / échec de
+        // chiffrement), le message reste dans le champ et chatStore.e2eeWarning
+        // affiche l'avertissement persistant (pas de perte de saisie).
+        newMessage = '';
+        replyingToMsg = null;
+        chatStore.showEmojiPicker = false;
+        // Scroller vers le haut pour voir le nouveau message
+        if (chatContainer) chatContainer.scrollTop = 0;
+      }
     } catch (e) {
       console.error('[Chat] send error:', e);
     } finally {
@@ -1186,7 +1191,13 @@
 
   async function submitEdit() {
     if (!editingMsgId || !editingContent.trim()) { cancelEdit(); return; }
-    await editMessage(editingMsgId, activeConvId, editingContent.trim());
+    const ok = await editMessage(editingMsgId, activeConvId, editingContent.trim());
+    if (!ok) {
+      // Échec (E2EE indisponible, chiffrement, réseau, serveur) : on conserve
+      // le brouillon et l'avertissement affiché — aucune perte de saisie.
+      console.warn('[Edit] modification non appliquée, brouillon conservé');
+      return;
+    }
     cancelEdit();
   }
 
@@ -1529,6 +1540,10 @@
         {/if}
       {/if}
     </header>
+
+    {#if chatStore.e2eeWarning}
+      <div class="e2ee-warning-banner" role="alert">⚠️ {chatStore.e2eeWarning}</div>
+    {/if}
 
   <div class="messages-container" bind:this={chatContainer} onscroll={handleMessagesScroll} onclick={() => { if (emojiPickerMsgId) emojiPickerMsgId = null; if (extendedEmojiMsgId) extendedEmojiMsgId = null; }}>
       {#if localMessages.length === 0}
@@ -2090,6 +2105,15 @@
   }
   .chat-header h2 { margin: 0; font-size: .85rem; color: var(--text-primary, #1e293b); flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .conn-error { font-size: .78rem; color: #dc2626; }
+  .e2ee-warning-banner {
+    padding: .4rem .8rem;
+    font-size: .78rem;
+    /* #b91c1c sur #fef2f2 = 5.91:1 (WCAG AA minimum 4.5:1 pour texte normal) ;
+       l'ancienne teinte #dc2626 ne faisait que 4.41:1. */
+    color: #b91c1c;
+    background: var(--error-bg, #fef2f2);
+    border-bottom: 1px solid var(--border, #e2e8f0);
+  }
   
   /* Transferts P2P */
   .p2p-transfers {
