@@ -13,13 +13,18 @@
 #    aucun workflow ne comparait le bundle servi au bundle attendu.
 #
 #  Le hash du bundle est un signal discriminant : il change dès qu'un
-#  asset CSS change. On compare donc :
-#    - bundle ATTENDU : provenant de l'artifact frontend du commit attendu
-#                       (ou reconstruit depuis les sources du commit)
-#    - bundle SERVI   : récupéré depuis l'URL de déploiement
+#  asset change (JS ou CSS). On compare donc l'ENSEMBLE des assets
+#  référencés par index.html (entry/chunks/nodes/assets), avec leur
+#  sha256, et pas seulement le premier CSS.
 #
-#  Sortie : exit 0 si conforme, exit 1 (rouge) sinon, avec les DEUX
-#  hashs dans le message d'erreur.
+#  Correction 2026-12-11 (faux vert 3178a273) : le contrôle précédent
+#  ne testait que 0.DyZ9Wpm1.css, identique entre l'ancien build et le
+#  build du commit, alors que 8 assets JS sur 12 étaient absents ou
+#  différents — un bundle obsolète était validé comme conforme.
+#
+#  Sortie : exit 0 si conforme, exit 1 (rouge) sinon, avec la liste des
+#  assets manquants/différents et leurs sha256 (attendu/servi) dans le
+#  message d'erreur — repris dans le step summary par le workflow.
 #
 #  Usage :
 #    DEPLOY_URL=http://192.168.1.192:6300 \
@@ -60,7 +65,7 @@ EXPECTED_BRANCH="${EXPECTED_BRANCH:-develop}"
 SKIP_ARTIFACT="${SKIP_ARTIFACT:-0}"
 FALLBACK_BUILD="${FALLBACK_BUILD:-0}"
 
-RED=$'\033[31m'; GREEN=$'\033[32m'; YELLOW=$'\033[33m'; BOLD=$'\033[1m'; RESET=$'\033[0m'
+RED=$'\033[31m'; GREEN=$'\033[32m'; BOLD=$'\033[1m'; RESET=$'\033[0m'
 
 fail() { echo "${RED}${BOLD}❌ DEPLOY GUARD — ÉCHEC${RESET}"; shift 0; for l in "$@"; do echo "   $l"; done; exit 1; }
 info() { echo "   $1"; }
@@ -174,30 +179,49 @@ if [ -z "$EXPECTED_INDEX" ] && [ "$FALLBACK_BUILD" = "1" ]; then
 fi
 
 # ---------------------------------------------------------------------
-# 3. Extraire le bundle attendu
+# 3. Extraire le bundle ATTENDU — TOUS les assets JS/CSS référencés
 # ---------------------------------------------------------------------
-extract_css() {
-  # $1 = fichier html → liste triée des noms de fichiers CSS
-  grep -oE '(/_app/immutable/)?assets/[A-Za-z0-9._-]+\.css' "$1" 2>/dev/null \
-    | sed -E 's|.*/||' | sort -u
+# Correction 2026-12-11 : on ne compare plus le premier CSS uniquement
+# (0.DyZ9Wpm1.css, inchangé entre deux builds) mais l'ensemble des
+# assets référencés par index.html : entry/*.js, chunks/*.js,
+# nodes/*.js et assets/*.css.
+extract_assets() {
+  # $1 = fichier html → liste triée des chemins relatifs sous /_app/immutable/
+  grep -oE '/_app/immutable/[A-Za-z0-9._/-]+\.(js|css)' "$1" 2>/dev/null \
+    | sed -E 's|^/_app/immutable/||' | sort -u
 }
 
 if [ -z "$EXPECTED_INDEX" ]; then
   fail "Aucun bundle ATTENDU disponible (artifact introuvable, repli désactivé). Impossible de vérifier — le garde-fou ne passe PAS par silence."
 fi
 
-mapfile -t EXPECTED_CSS < <(extract_css "$EXPECTED_INDEX")
-[ ${#EXPECTED_CSS[@]} -gt 0 ] || fail "Aucune référence CSS trouvée dans le bundle attendu ($EXPECTED_INDEX)."
-
-# sha256 du (premier) CSS attendu
-EXPECTED_CSS_MAIN="${EXPECTED_CSS[0]}"
-EXPECTED_CSS_PATH="$([ -n "$EXPECTED_DIR" ] && echo "$EXPECTED_DIR" || echo "$ARTIFACT_DIR")/_app/immutable/assets/$EXPECTED_CSS_MAIN"
-EXPECTED_CSS_SHA=""
-if [ -f "$EXPECTED_CSS_PATH" ]; then
-  EXPECTED_CSS_SHA="$(sha256sum "$EXPECTED_CSS_PATH" | cut -d' ' -f1)"
+# Racine du bundle attendu (build local fourni ou artifact extrait)
+if [ -n "$EXPECTED_DIR" ] && [ -f "$EXPECTED_DIR/index.html" ]; then
+  EXPECTED_ROOT="$EXPECTED_DIR"
+elif [ -n "$ARTIFACT_DIR" ] && [ -f "$ARTIFACT_DIR/index.html" ]; then
+  EXPECTED_ROOT="$ARTIFACT_DIR"
+else
+  fail "Bundle attendu introuvable (index.html absent)."
 fi
-info "bundle attendu : ${EXPECTED_CSS[*]}"
-[ -n "$EXPECTED_CSS_SHA" ] && info "sha256 attendu : $EXPECTED_CSS_SHA"
+
+mapfile -t EXPECTED_ASSETS < <(extract_assets "$EXPECTED_INDEX")
+[ ${#EXPECTED_ASSETS[@]} -gt 0 ] || fail "Aucune référence JS/CSS trouvée dans le bundle attendu ($EXPECTED_INDEX)."
+
+# sha256 de chaque asset attendu
+declare -A EXPECTED_SHA=()
+MISSING_LOCAL=()
+for a in "${EXPECTED_ASSETS[@]}"; do
+  f="$EXPECTED_ROOT/_app/immutable/$a"
+  if [ -f "$f" ]; then
+    EXPECTED_SHA["$a"]="$(sha256sum "$f" | cut -d' ' -f1)"
+  else
+    MISSING_LOCAL+=("$a")
+  fi
+done
+[ ${#MISSING_LOCAL[@]} -eq 0 ] || fail "Bundle attendu incomplet (assets absents de $EXPECTED_ROOT) : ${MISSING_LOCAL[*]}"
+
+info "bundle attendu : ${#EXPECTED_ASSETS[@]} assets (JS + CSS) — index sha256 $(sha256sum "$EXPECTED_INDEX" | cut -d' ' -f1)"
+info "assets attendus : ${EXPECTED_ASSETS[*]}"
 
 # ---------------------------------------------------------------------
 # 4. Récupérer le bundle SERVI
@@ -208,18 +232,25 @@ info "bundle attendu : ${EXPECTED_CSS[*]}"
 SERVED_SOURCE=""
 SERVED_INDEX_RAW=""
 
+INSTANCE_REACHABLE=0
 if [ -n "$DEPLOY_URL" ]; then
   info "instance : $DEPLOY_URL"
   SERVED_INDEX_RAW="$WORK/served-index.html"
-  if curl -fsS -m 30 "$DEPLOY_URL/" -o "$SERVED_INDEX_RAW" 2>/dev/null \
-     && grep -q "/_app/immutable/" "$SERVED_INDEX_RAW"; then
-    SERVED_SOURCE="instance"
+  if curl -fsSL -m 30 "$DEPLOY_URL/" -o "$SERVED_INDEX_RAW" 2>/dev/null; then
+    INSTANCE_REACHABLE=1
+    if grep -q "/_app/immutable/" "$SERVED_INDEX_RAW"; then
+      SERVED_SOURCE="instance"
+    else
+      info "instance répond mais ne sert pas le bundle Nook (index.html sans /_app/immutable/)."
+    fi
   else
-    info "instance injoignable ou réponse non Nook ($DEPLOY_URL)."
+    info "instance injoignable ($DEPLOY_URL)."
   fi
 fi
 
-# --- Repli image (GHCR) -------------------------------------------------
+# --- Repli image (GHCR) : uniquement quand l'instance est injoignable.
+#     Une instance joignable qui ne sert pas le bundle Nook est un échec
+#     de déploiement, pas une raison de se rabattre sur l'image (faux vert).
 fetch_image_static() {
   # $1 = image (ex. ghcr.io/mx10-ac2n/nook:dev), $2 = outdir
   # stdout : chemin de l'index.html extrait (exit 0), sinon IMGERR… (exit 3)
@@ -227,17 +258,21 @@ fetch_image_static() {
 import io, json, os, sys, tarfile, urllib.request, warnings
 warnings.filterwarnings("ignore")
 ref, outdir = sys.argv[1], sys.argv[2]
+scheme = "https"
+if "://" in ref:
+    scheme, _, ref = ref.partition("://")
 reg, _, rest = ref.partition("/")
 repo, _, tag = rest.rpartition(":")
 if not tag or tag == rest:
     repo, tag = rest, "latest"
+base = f"{scheme}://{reg}"
 
 def get(url, hdr=None, raw=False):
     r = urllib.request.urlopen(urllib.request.Request(url, headers=hdr or {}), timeout=180)
     return r.read() if raw else r
 
 try:
-    tok = json.load(get(f"https://{reg}/token?scope=repository:{repo}:pull&service={reg}"))["token"]
+    tok = json.load(get(f"{base}/token?scope=repository:{repo}:pull&service={reg}"))["token"]
 except Exception as e:
     print("IMGERR token:", e); sys.exit(3)
 AH = {"Authorization": f"Bearer {tok}"}
@@ -246,7 +281,7 @@ ACC = ("application/vnd.oci.image.index.v1+json,"
        "application/vnd.docker.distribution.manifest.v2+json,"
        "application/vnd.oci.image.manifest.v1+json")
 try:
-    ml = json.load(get(f"https://{reg}/v2/{repo}/manifests/{tag}", {**AH, "Accept": ACC}))
+    ml = json.load(get(f"{base}/v2/{repo}/manifests/{tag}", {**AH, "Accept": ACC}))
 except Exception as e:
     print("IMGERR manifest:", e); sys.exit(3)
 
@@ -258,12 +293,12 @@ if "manifests" in ml:
     if amd is None and ml["manifests"]:
         amd = ml["manifests"][0]["digest"]
     if amd:
-        man = json.load(get(f"https://{reg}/v2/{repo}/manifests/{amd}", {**AH, "Accept": ACC}))
+        man = json.load(get(f"{base}/v2/{repo}/manifests/{amd}", {**AH, "Accept": ACC}))
 
 os.makedirs(outdir, exist_ok=True)
 for layer in man.get("layers", []):
     try:
-        data = get(f"https://{reg}/v2/{repo}/blobs/{layer['digest']}", AH, raw=True)
+        data = get(f"{base}/v2/{repo}/blobs/{layer['digest']}", AH, raw=True)
         tf = tarfile.open(fileobj=io.BytesIO(data), mode="r:*")
     except Exception:
         continue
@@ -281,7 +316,7 @@ print("IMGERR: app/static/index.html absent de toutes les couches"); sys.exit(3)
 PY
 }
 
-if [ -z "$SERVED_SOURCE" ] && [ -n "$DEPLOY_IMAGE" ]; then
+if [ -z "$SERVED_SOURCE" ] && [ "$INSTANCE_REACHABLE" != "1" ] && [ -n "$DEPLOY_IMAGE" ]; then
   info "repli image : $DEPLOY_IMAGE"
   IMG_OUT="$(PYTHONWARNINGS=ignore fetch_image_static "$DEPLOY_IMAGE" "$WORK/image" 2>/dev/null | tail -n 1)" || true
   case "$IMG_OUT" in
@@ -297,35 +332,81 @@ if [ -z "$SERVED_SOURCE" ] && [ -n "$DEPLOY_IMAGE" ]; then
 fi
 
 if [ -z "$SERVED_SOURCE" ]; then
+  if [ "$INSTANCE_REACHABLE" = "1" ]; then
+    fail "L'instance ($DEPLOY_URL) répond mais ne sert pas le bundle Nook (index.html sans référence /_app/immutable/). Le garde-fou ne passe PAS par silence."
+  fi
   fail "Ni l'instance ($DEPLOY_URL) ni l'image (${DEPLOY_IMAGE:-non définie}) n'a pu être mesurée — le garde-fou ne passe PAS par silence."
 fi
 
-mapfile -t SERVED_CSS < <(extract_css "$SERVED_INDEX_RAW")
-[ ${#SERVED_CSS[@]} -gt 0 ] || fail "Aucune référence CSS trouvée dans le bundle servi ($SERVED_SOURCE)."
-info "bundle servi   : ${SERVED_CSS[*]}"
+mapfile -t SERVED_ASSETS < <(extract_assets "$SERVED_INDEX_RAW")
+[ ${#SERVED_ASSETS[@]} -gt 0 ] || fail "Aucune référence JS/CSS trouvée dans le bundle servi ($SERVED_SOURCE)."
+info "bundle servi   : ${#SERVED_ASSETS[@]} assets (JS + CSS) — index sha256 $(sha256sum "$SERVED_INDEX_RAW" | cut -d' ' -f1)"
+info "assets servi   : ${SERVED_ASSETS[*]}"
 
-SERVED_CSS_MAIN="${SERVED_CSS[0]}"
+# Racine du bundle servi (null pour l'instance, servie par HTTP ; sinon
+# le répertoire extrait de l'image GHCR)
 if [ "$SERVED_SOURCE" = "instance" ]; then
-  SERVED_CSS_FILE="$WORK/served.css"
-  if ! curl -fsS -m 30 "$DEPLOY_URL/_app/immutable/assets/$SERVED_CSS_MAIN" -o "$SERVED_CSS_FILE" 2>/dev/null; then
-    fail "Le CSS servi référencé est introuvable : /_app/immutable/assets/$SERVED_CSS_MAIN (404 sur $DEPLOY_URL)."
-  fi
+  SERVED_ROOT=""
 else
-  SERVED_CSS_FILE="$WORK/image/app/static/_app/immutable/assets/$SERVED_CSS_MAIN"
-  [ -f "$SERVED_CSS_FILE" ] || fail "Le CSS est absent de l'image : _app/immutable/assets/$SERVED_CSS_MAIN."
+  SERVED_ROOT="$WORK/image/app/static"
 fi
-SERVED_CSS_SHA="$(sha256sum "$SERVED_CSS_FILE" | cut -d' ' -f1)"
-info "sha256 servi   : $SERVED_CSS_SHA"
+
+fetch_served_asset() {
+  # $1 = chemin relatif de l'asset, $2 = fichier de sortie
+  mkdir -p "$(dirname "$2")"
+  if [ "$SERVED_SOURCE" = "instance" ]; then
+    curl -fsSL -m 30 "$DEPLOY_URL/_app/immutable/$1" -o "$2" 2>/dev/null
+  else
+    cp "$SERVED_ROOT/_app/immutable/$1" "$2" 2>/dev/null
+  fi
+}
 
 # ---------------------------------------------------------------------
-# 5. Comparaison
+# 5. Comparaison — ENSEMBLE des assets (JS + CSS), sha256
 # ---------------------------------------------------------------------
-if [ "${EXPECTED_CSS[*]}" = "${SERVED_CSS[*]}" ] && [ -n "$EXPECTED_CSS_SHA" ] && [ "$EXPECTED_CSS_SHA" = "$SERVED_CSS_SHA" ]; then
-  echo ""
+declare -A SERVED_SET=()
+for a in "${SERVED_ASSETS[@]}"; do SERVED_SET["$a"]=1; done
+
+ALL_ASSETS="$(printf '%s\n' "${EXPECTED_ASSETS[@]}" "${SERVED_ASSETS[@]}" | sort -u)"
+
+declare -a MISSING=() DIFFERENT=() ROWS=()
+while IFS= read -r a; do
+  exp="${EXPECTED_SHA[$a]:-}"
+  serv="-"
+  status="OK"
+
+  if [ -z "${SERVED_SET[$a]:-}" ]; then
+    status="MANQUANT"
+  elif ! fetch_served_asset "$a" "$WORK/served/$a"; then
+    status="INTROUVABLE"
+  else
+    serv="$(sha256sum "$WORK/served/$a" | cut -d' ' -f1)"
+    if [ -z "$exp" ]; then
+      status="SANS-EQUIVENT"
+    elif [ "$serv" != "$exp" ]; then
+      status="DIFFERENT"
+    fi
+  fi
+
+  case "$status" in
+    OK) ;;
+    MANQUANT|INTROUVABLE)
+      MISSING+=("$a — $status (attendu sha256 ${exp:-incalculable}, servi —)")
+      ;;
+    *)
+      DIFFERENT+=("$a — $status (attendu ${exp:-incalculable}, servi $serv)")
+      ;;
+  esac
+  ROWS+=("$a|$status|$exp|$serv")
+done <<< "$ALL_ASSETS"
+
+echo ""
+if [ ${#MISSING[@]} -eq 0 ] && [ ${#DIFFERENT[@]} -eq 0 ]; then
   echo "${GREEN}${BOLD}✅ DEPLOY GUARD — OK${RESET}"
   echo "   commit attendu : $EXPECTED_SHA_FULL"
-  echo "   bundle servi   : ${SERVED_CSS[*]} (sha256 $SERVED_CSS_SHA)"
+  echo "   assets vérifiés : ${#EXPECTED_ASSETS[@]} (JS + CSS) — identiques au bundle attendu"
   echo "   source         : $SERVED_SOURCE"
+  echo "   index.html sha256 : servi $(sha256sum "$SERVED_INDEX_RAW" | cut -d' ' -f1) / attendu $(sha256sum "$EXPECTED_INDEX" | cut -d' ' -f1)"
   echo "   conforme au bundle du commit attendu."
   exit 0
 fi
@@ -334,11 +415,22 @@ echo ""
 echo "${RED}${BOLD}❌ DEPLOY GUARD — LE BUNDLE SERVI NE CORRESPOND PAS AU COMMIT ATTENDU${RESET}"
 echo ""
 echo "   commit attendu : $EXPECTED_SHA_FULL"
-echo "   bundle attendu : ${EXPECTED_CSS[*]}   (sha256 ${EXPECTED_CSS_SHA:-incalculable})"
-echo "   bundle servi   : ${SERVED_CSS[*]}   (sha256 $SERVED_CSS_SHA)"
+echo "   assets attendus : ${#EXPECTED_ASSETS[@]} (JS + CSS) — index sha256 $(sha256sum "$EXPECTED_INDEX" | cut -d' ' -f1)"
+echo "   assets servi    : ${#SERVED_ASSETS[@]} (JS + CSS) — index sha256 $(sha256sum "$SERVED_INDEX_RAW" | cut -d' ' -f1)"
 echo "   source         : $SERVED_SOURCE"
 [ "$SERVED_SOURCE" = "instance" ] && echo "   instance       : $DEPLOY_URL"
 [ "$SERVED_SOURCE" = "image" ] && echo "   image          : $DEPLOY_IMAGE"
+echo ""
+echo "   ❌ MANQUANTS / INTROUVABLES sur la source servie (${#MISSING[@]}) :"
+for l in "${MISSING[@]}"; do echo "     - $l"; done
+echo "   ❌ DIFFÉRENTS ou SANS ÉQUIVENT dans le bundle attendu (${#DIFFERENT[@]}) :"
+for l in "${DIFFERENT[@]}"; do echo "     - $l"; done
+echo ""
+echo "   Détail complet (asset | statut | sha256 attendu | sha256 servi) :"
+for row in "${ROWS[@]}"; do
+  IFS='|' read -r a st e s <<< "$row"
+  printf '     %-44s %-14s %s / %s\n' "$a" "$st" "${e:-incalculable}" "${s:-—}"
+done
 echo ""
 if [ "$SERVED_SOURCE" = "image" ]; then
   echo "   → L'image déployée ne contient pas le bundle du commit attendu."
