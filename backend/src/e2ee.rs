@@ -3139,11 +3139,12 @@ mod tests {
     }
 
     /// Lit l'état du message + ses enveloppes pour vérifier l'absence d'écriture partielle.
+    type MessageRow = (String, Option<String>, bool, Option<i32>, Option<i64>);
     async fn message_state(
         pool: &SqlitePool,
         msg_id: &str,
     ) -> (String, Option<String>, bool, Option<i32>, Option<i64>, Vec<(String, String, i32)>) {
-        let row: Option<(String, Option<String>, bool, Option<i32>, Option<i64>)> = sqlx::query_as(
+        let row: Option<MessageRow> = sqlx::query_as(
             "SELECT content, nonce, encrypted, group_key_version, edited_at
              FROM messages WHERE id = ?",
         )
