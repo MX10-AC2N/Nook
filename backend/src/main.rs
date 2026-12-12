@@ -590,7 +590,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/conversations/{id}/group-key-version", get(db::get_group_key_version))
         .route(
             "/conversations/{conv_id}/messages/{msg_id}",
-            axum::routing::patch(db::edit_message).delete(db::delete_message),
+            axum::routing::get(db::get_message)
+                .patch(db::edit_message)
+                .delete(db::delete_message),
         )
         .route("/upload", post(upload::upload_handler))
         .route("/upload/chat", post(upload::upload_chat_file))

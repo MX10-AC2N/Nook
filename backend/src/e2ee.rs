@@ -366,11 +366,16 @@ pub async fn get_my_encrypted_key(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Fonction utilitaire appelée depuis db.rs::send_message
-// Insère les clés chiffrées dans message_keys après insertion du message.
+// Fonction utilitaire appelée depuis db.rs::send_message et db.rs::edit_message
+// Insère/mets à jour les clés chiffrées dans message_keys.
+//
+// Prend une connexion SQLite (pas forcément un Pool) pour pouvoir être appelée
+// dans une transaction : edit_message doit rendre atomique le UPDATE des
+// métadonnées de chiffrement ET le remplacement des enveloppes, sinon un
+// échec d'INSERT laisserait un message chiffré sans ses clés (illisible).
 // ─────────────────────────────────────────────────────────────────────────────
-pub async fn store_message_keys(
-    pool: &sqlx::SqlitePool,
+pub async fn store_message_keys_conn(
+    conn: &mut sqlx::SqliteConnection,
     message_id: &str,
     encrypted_keys: &HashMap<String, String>,
     sender_key_version: i32,
@@ -384,9 +389,84 @@ pub async fn store_message_keys(
         .bind(recipient_id)
         .bind(encrypted_key)
         .bind(sender_key_version)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
     }
+    Ok(())
+}
+
+pub async fn store_message_keys(
+    pool: &sqlx::SqlitePool,
+    message_id: &str,
+    encrypted_keys: &HashMap<String, String>,
+    sender_key_version: i32,
+) -> Result<(), sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    store_message_keys_conn(&mut conn, message_id, encrypted_keys, sender_key_version).await
+}
+
+/// Paramètres d'une édition de message : métadonnées de chiffrement + enveloppes.
+/// Struct dédiée pour garder `apply_message_edit_atomic` sous le seuil clippy
+/// (too_many_arguments) et documenter l'objet atomique à écrire.
+pub struct MessageEditUpdate<'a> {
+    pub msg_id: &'a str,
+    pub content: &'a str,
+    pub encrypted: bool,
+    pub nonce: Option<&'a str>,
+    pub group_key_version: Option<i32>,
+    pub sender_key_version: i32,
+    pub encrypted_keys: &'a HashMap<String, String>,
+    pub edited_at: i64,
+}
+
+/// Applique une édition de message de façon ATOMIQUE.
+///
+/// Effacement + réinsertion des enveloppes de clé de session est lié au UPDATE
+/// des métadonnées de chiffrement (content/nonce/encrypted/group_key_version/
+/// edited_at) dans une unique transaction : commit seul si tout réussit,
+/// rollback complet sinon. Sans cela, un échec d'INSERT des enveloppes laissait
+/// le message avec le nouveau ciphertext/nonce et SANS clés → illisible, avec
+/// un 500 alors que la donnée avait partiellement commité.
+pub async fn apply_message_edit_atomic(
+    db: &sqlx::SqlitePool,
+    update: &MessageEditUpdate<'_>,
+) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
+
+    sqlx::query(
+        "UPDATE messages
+            SET content = ?, nonce = ?, encrypted = ?, group_key_version = ?, edited_at = ?
+          WHERE id = ?",
+    )
+    .bind(update.content)
+    .bind(update.nonce)
+    .bind(update.encrypted)
+    .bind(update.group_key_version)
+    .bind(update.edited_at)
+    .bind(update.msg_id)
+    .execute(&mut *tx)
+    .await?;
+
+    // Les enveloppes sont liées au ciphertext : après re-chiffrement, les
+    // anciennes sont invalides. Remplacement intégral (même pour V2 groupe :
+    // nettoyage des éventuelles enveloppes legacy résiduelles).
+    sqlx::query("DELETE FROM message_keys WHERE message_id = ?")
+        .bind(update.msg_id)
+        .execute(&mut *tx)
+        .await?;
+
+    if update.encrypted && !update.encrypted_keys.is_empty() {
+        // `Transaction` derefère vers `SqliteConnection`.
+        store_message_keys_conn(
+            &mut tx,
+            update.msg_id,
+            update.encrypted_keys,
+            update.sender_key_version,
+        )
+        .await?;
+    }
+
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1287,6 +1367,8 @@ mod tests {
     use uuid::Uuid;
 
     use crate::auth::CurrentUser;
+    use crate::db::{edit_message, EditMessageRequest};
+    use axum::response::IntoResponse;
     use crate::config::Config;
     use crate::db::User;
     use crate::presence::PresenceState;
@@ -2200,7 +2282,7 @@ mod tests {
         dist2.insert(bob.id.clone(), "enc-key-v2".to_string());
         distribute_group_keys(
             AxumState(state.clone()),
-            Extension(CurrentUser(alice)),
+            Extension(CurrentUser(alice.clone())),
             Path(conv_id.clone()),
             Json(DistributeKeysRequest { distributions: dist2, keyVersion: 2 }),
         )
@@ -2394,7 +2476,7 @@ mod tests {
         };
         let _ = add_member_key(
             AxumState(state.clone()),
-            Extension(CurrentUser(alice.clone())),
+            Extension(CurrentUser(alice)),
             Path(conv_id.clone()),
             Json(body),
         )
@@ -2981,7 +3063,7 @@ mod tests {
         dist.insert(bob.id.clone(), "bob-key".to_string());
         let _ = distribute_group_keys(
             AxumState(state.clone()),
-            Extension(CurrentUser(alice.clone())),
+            Extension(CurrentUser(alice)),
             Path(conv_id.clone()),
             Json(DistributeKeysRequest { distributions: dist, keyVersion: 1 }),
         )
@@ -3001,5 +3083,335 @@ mod tests {
         let resp = result.expect("non-creator member should read own key on private group");
         assert_eq!(resp.encrypted_key, "bob-key");
         assert_eq!(resp.keyVersion, 1);
+    }
+
+    // ═════════════════════════════════════════════════════════════════════
+    // F1 — Atomicité de edit_message
+    //
+    // L'édition doit mettre à jour les métadonnées de chiffrement (content,
+    // nonce, encrypted, group_key_version, edited_at) ET remplacer les
+    // enveloppes dans message_keys dans une transaction. Si l'INSERT (ou le
+    // DELETE des enveloppes) échoue, tout doit être rollé back : le message
+    // reste à son ancien ciphertext/nonce, jamais de ciphertext sans clés.
+    // ═════════════════════════════════════════════════════════════════════
+
+    async fn seed_message_keys(
+        pool: &SqlitePool,
+        msg_id: &str,
+        keys: &[(&str, &str, i32)],
+    ) {
+        for (recipient_id, encrypted_key, version) in keys {
+            sqlx::query(
+                "INSERT INTO message_keys (message_id, recipient_id, encrypted_key, sender_key_version)
+                 VALUES (?, ?, ?, ?)",
+            )
+            .bind(msg_id)
+            .bind(recipient_id)
+            .bind(encrypted_key)
+            .bind(version)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn set_message_envelope(
+        pool: &SqlitePool,
+        msg_id: &str,
+        content: &str,
+        nonce: &str,
+        encrypted: bool,
+        group_key_version: Option<i32>,
+    ) {
+        sqlx::query(
+            "UPDATE messages
+             SET content = ?, nonce = ?, encrypted = ?, group_key_version = ?, edited_at = NULL
+             WHERE id = ?",
+        )
+        .bind(content)
+        .bind(nonce)
+        .bind(encrypted)
+        .bind(group_key_version)
+        .bind(msg_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// Lit l'état du message + ses enveloppes pour vérifier l'absence d'écriture partielle.
+    async fn message_state(
+        pool: &SqlitePool,
+        msg_id: &str,
+    ) -> (String, Option<String>, bool, Option<i32>, Option<i64>, Vec<(String, String, i32)>) {
+        let row: Option<(String, Option<String>, bool, Option<i32>, Option<i64>)> = sqlx::query_as(
+            "SELECT content, nonce, encrypted, group_key_version, edited_at
+             FROM messages WHERE id = ?",
+        )
+        .bind(msg_id)
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+        let (content, nonce, encrypted, group_key_version, edited_at) =
+            row.expect("message doit exister");
+
+        let keys: Vec<(String, String, i32)> = sqlx::query_as(
+            "SELECT recipient_id, encrypted_key, sender_key_version
+             FROM message_keys WHERE message_id = ? ORDER BY recipient_id",
+        )
+        .bind(msg_id)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+
+        (content, nonce, encrypted, group_key_version, edited_at, keys)
+    }
+
+    /// Appelle le handler `edit_message` et retourne la Response concrète
+    /// (le handler renvoie `impl IntoResponse`, sans lequel `.status()` est inaccessible).
+    async fn edit_response(
+        state: AxumState<Arc<crate::SharedState>>,
+        user: Extension<CurrentUser>,
+        path: Path<(String, String)>,
+        req: Json<EditMessageRequest>,
+    ) -> axum::response::Response {
+        edit_message(state, user, path, req)
+            .await
+            .into_response()
+    }
+
+    #[tokio::test]
+    async fn test_edit_message_legacy_rollback_on_key_insert_failure() {
+        let pool = setup_test_db().await;
+        let state = make_state(pool.clone());
+        let alice = seed_user(&pool, "alice", "pass", Some(&valid_public_key())).await;
+        let bob = seed_user(&pool, "bob", "pass", Some(&valid_public_key())).await;
+        let conv_id = seed_conversation(&pool, &alice.id).await;
+        add_participant(&pool, &conv_id, &bob.id).await;
+        let msg_id = seed_message(&pool, &conv_id, &alice.id).await;
+
+        let old_content = "old-legacy-ciphertext";
+        let old_nonce = "old-legacy-nonce";
+        set_message_envelope(&pool, &msg_id, old_content, old_nonce, true, None).await;
+        seed_message_keys(&pool, &msg_id, &[
+            (&alice.id, "old-key-alice", 1),
+            (&bob.id, "old-key-bob", 1),
+        ])
+        .await;
+
+        // Simule un échec d'INSERT des enveloppes (contrainte/DB) : le trigger
+        // aborte toute insertion dans message_keys pour cette base de test.
+        sqlx::query(
+            "CREATE TRIGGER fail_keys_insert BEFORE INSERT ON message_keys
+             BEGIN SELECT RAISE(ABORT, 'simulated insert failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let req = EditMessageRequest {
+            content: "new-legacy-ciphertext".to_string(),
+            encrypted: Some(true),
+            nonce: Some("new-legacy-nonce".to_string()),
+            encrypted_keys: std::collections::HashMap::from([
+                (alice.id.clone(), "new-key-alice".to_string()),
+                (bob.id.clone(), "new-key-bob".to_string()),
+            ]),
+            sender_key_version: Some(2),
+            group_key_version: None,
+        };
+
+        let resp = edit_response(
+            AxumState(state.clone()),
+            Extension(CurrentUser(alice.clone())),
+            Path((conv_id.clone(), msg_id.clone())),
+            Json(req),
+        )
+        .await;
+
+        assert_eq!(
+            resp.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "l'échec d'INSERT des enveloppes doit renvoyer 500"
+        );
+
+        // Rollback complet : message inchangé (pas de nouveau ciphertext/nonce,
+        // pas de edited_at) ET anciennes enveloppes intactes.
+        let (content, nonce, encrypted, group_key_version, edited_at, keys) =
+            message_state(&pool, &msg_id).await;
+        assert_eq!(content, old_content, "le ciphertext ne doit pas avoir été mis à jour");
+        assert_eq!(nonce.as_deref(), Some(old_nonce), "le nonce ne doit pas avoir été mis à jour");
+        assert!(encrypted, "le message doit rester chiffré");
+        assert_eq!(group_key_version, None);
+        assert_eq!(edited_at, None, "edited_at ne doit pas avoir été écrit (pas d'écriture partielle)");
+        assert_eq!(keys.len(), 2, "les anciennes enveloppes doivent toujours être présentes");
+        let key_map: std::collections::HashMap<&str, &str> =
+            keys.iter().map(|(r, k, _)| (r.as_str(), k.as_str())).collect();
+        assert_eq!(key_map[alice.id.as_str()], "old-key-alice");
+        assert_eq!(key_map[bob.id.as_str()], "old-key-bob");
+        assert!(keys.iter().all(|(_, _, v)| *v == 1), "aucune nouvelle version de clé ne doit avoir été écrite");
+    }
+
+    #[tokio::test]
+    async fn test_edit_message_group_v2_rollback_on_key_delete_failure() {
+        let pool = setup_test_db().await;
+        let state = make_state(pool.clone());
+        let alice = seed_user(&pool, "alice", "pass", Some(&valid_public_key())).await;
+        let bob = seed_user(&pool, "bob", "pass", Some(&valid_public_key())).await;
+        let conv_id = seed_conversation(&pool, &alice.id).await;
+        add_participant(&pool, &conv_id, &bob.id).await;
+        let msg_id = seed_message(&pool, &conv_id, &alice.id).await;
+
+        let old_content = "old-v2-ciphertext";
+        let old_nonce = "old-v2-nonce";
+        set_message_envelope(&pool, &msg_id, old_content, old_nonce, true, Some(1)).await;
+        // Enveloppe legacy résiduelle : l'édition V2 doit la nettoyer (DELETE).
+        seed_message_keys(&pool, &msg_id, &[(&bob.id, "stale-legacy-key", 1)]).await;
+
+        // Simule un échec du DELETE des enveloppes (avant l'INSERT éventuel).
+        sqlx::query(
+            "CREATE TRIGGER fail_keys_delete BEFORE DELETE ON message_keys
+             BEGIN SELECT RAISE(ABORT, 'simulated delete failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let req = EditMessageRequest {
+            content: "new-v2-ciphertext".to_string(),
+            encrypted: Some(true),
+            nonce: Some("new-v2-nonce".to_string()),
+            encrypted_keys: std::collections::HashMap::new(),
+            sender_key_version: Some(2),
+            group_key_version: Some(2),
+        };
+
+        let resp = edit_response(
+            AxumState(state.clone()),
+            Extension(CurrentUser(alice.clone())),
+            Path((conv_id.clone(), msg_id.clone())),
+            Json(req),
+        )
+        .await;
+
+        assert_eq!(
+            resp.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "l'échec du DELETE des enveloppes doit renvoyer 500"
+        );
+
+        // Rollback : group_key_version reste à 1, content/nonce anciens,
+        // et l'enveloppe résiduelle n'a pas été supprimée.
+        let (content, nonce, encrypted, group_key_version, edited_at, keys) =
+            message_state(&pool, &msg_id).await;
+        assert_eq!(content, old_content, "le ciphertext V2 ne doit pas avoir été mis à jour");
+        assert_eq!(nonce.as_deref(), Some(old_nonce));
+        assert!(encrypted);
+        assert_eq!(group_key_version, Some(1), "la version de groupe ne doit pas avoir été mise à jour");
+        assert_eq!(edited_at, None, "edited_at ne doit pas avoir été écrit");
+        assert_eq!(keys.len(), 1, "l'enveloppe résiduelle ne doit pas avoir été supprimée");
+        assert_eq!(keys[0].1, "stale-legacy-key");
+    }
+
+    #[tokio::test]
+    async fn test_edit_message_legacy_success_replaces_keys_atomically() {
+        let pool = setup_test_db().await;
+        let state = make_state(pool.clone());
+        let alice = seed_user(&pool, "alice", "pass", Some(&valid_public_key())).await;
+        let bob = seed_user(&pool, "bob", "pass", Some(&valid_public_key())).await;
+        let conv_id = seed_conversation(&pool, &alice.id).await;
+        add_participant(&pool, &conv_id, &bob.id).await;
+        let msg_id = seed_message(&pool, &conv_id, &alice.id).await;
+
+        set_message_envelope(&pool, &msg_id, "old-legacy-ciphertext", "old-legacy-nonce", true, None)
+            .await;
+        seed_message_keys(&pool, &msg_id, &[
+            (&alice.id, "old-key-alice", 1),
+            (&bob.id, "old-key-bob", 1),
+        ])
+        .await;
+
+        let req = EditMessageRequest {
+            content: "new-legacy-ciphertext".to_string(),
+            encrypted: Some(true),
+            nonce: Some("new-legacy-nonce".to_string()),
+            encrypted_keys: std::collections::HashMap::from([
+                (alice.id.clone(), "new-key-alice".to_string()),
+                (bob.id.clone(), "new-key-bob".to_string()),
+            ]),
+            sender_key_version: Some(2),
+            group_key_version: None,
+        };
+
+        let resp = edit_response(
+            AxumState(state.clone()),
+            Extension(CurrentUser(alice.clone())),
+            Path((conv_id.clone(), msg_id.clone())),
+            Json(req),
+        )
+        .await;
+
+        assert_eq!(resp.status(), axum::http::StatusCode::OK, "l'édition legacy doit réussir");
+
+        let (content, nonce, _encrypted, group_key_version, edited_at, keys) =
+            message_state(&pool, &msg_id).await;
+        assert_eq!(content, "new-legacy-ciphertext");
+        assert_eq!(nonce.as_deref(), Some("new-legacy-nonce"));
+        assert_eq!(group_key_version, None);
+        assert!(edited_at.is_some(), "edited_at doit être écrit");
+        assert_eq!(keys.len(), 2, "les anciennes enveloppes doivent être remplacées");
+        // IDs utilisateurs = UUID : on indexe par destinataire plutôt que
+        // de dépendre de l'ordre trié.
+        let key_map: std::collections::HashMap<&str, &str> =
+            keys.iter().map(|(r, k, _)| (r.as_str(), k.as_str())).collect();
+        assert_eq!(key_map[alice.id.as_str()], "new-key-alice");
+        assert_eq!(key_map[bob.id.as_str()], "new-key-bob");
+        assert!(keys.iter().all(|(_, _, v)| *v == 2), "les enveloppes doivent porter la nouvelle version d'expéditeur");
+    }
+
+    #[tokio::test]
+    async fn test_edit_message_group_v2_success_clears_legacy_keys() {
+        let pool = setup_test_db().await;
+        let state = make_state(pool.clone());
+        let alice = seed_user(&pool, "alice", "pass", Some(&valid_public_key())).await;
+        let bob = seed_user(&pool, "bob", "pass", Some(&valid_public_key())).await;
+        let conv_id = seed_conversation(&pool, &alice.id).await;
+        add_participant(&pool, &conv_id, &bob.id).await;
+        let msg_id = seed_message(&pool, &conv_id, &alice.id).await;
+
+        set_message_envelope(&pool, &msg_id, "old-v2-ciphertext", "old-v2-nonce", true, Some(1))
+            .await;
+        // Résidu legacy à nettoyer lors de l'édition V2.
+        seed_message_keys(&pool, &msg_id, &[(&bob.id, "stale-legacy-key", 1)]).await;
+
+        let req = EditMessageRequest {
+            content: "new-v2-ciphertext".to_string(),
+            encrypted: Some(true),
+            nonce: Some("new-v2-nonce".to_string()),
+            encrypted_keys: std::collections::HashMap::new(),
+            sender_key_version: Some(2),
+            group_key_version: Some(2),
+        };
+
+        let resp = edit_response(
+            AxumState(state.clone()),
+            Extension(CurrentUser(alice.clone())),
+            Path((conv_id.clone(), msg_id.clone())),
+            Json(req),
+        )
+        .await;
+
+        assert_eq!(
+            resp.status(),
+            axum::http::StatusCode::OK,
+            "l'édition V2 groupe doit réussir"
+        );
+
+        let (content, nonce, _encrypted, group_key_version, edited_at, keys) =
+            message_state(&pool, &msg_id).await;
+        assert_eq!(content, "new-v2-ciphertext");
+        assert_eq!(nonce.as_deref(), Some("new-v2-nonce"));
+        assert_eq!(group_key_version, Some(2), "la version de groupe doit être mise à jour");
+        assert!(edited_at.is_some());
+        assert!(keys.is_empty(), "les enveloppes legacy résiduelles doivent être nettoyées (pas d'INSERT V2)");
     }
 }
