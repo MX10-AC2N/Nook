@@ -16,38 +16,81 @@ test.describe('E2EE Chat — Encryption + Decryption', () => {
   });
 
   test('E2EE: crypto store initializes', async ({ page }) => {
-    // cryptoStore est un module $state Svelte, pas sur window.
-    // On vérifie via IndexedDB + sessionStorage (preuve que E2EE a initialisé)
+    // B2 : la seule source de vérité est IndexedDB (DB 'NookCrypto', store 'keys'),
+    // clé privée chiffrée avec le mot de passe. Aucune clé en clair dans
+    // localStorage/sessionStorage (ancien cache legacy supprimé par DT-01 B2).
     const cryptoStatus = await page.evaluate(async () => {
-      // Wait for crypto store to initialize
-      await new Promise(resolve => setTimeout(resolve, 2000));
+      // Attendre que le layout ait chargé libsodium + déverrouillé le store
+      await new Promise(resolve => setTimeout(resolve, 3000));
 
-      // Vérifier les preuves d'initialisation E2EE
-      const hasSessionKeys = !!(sessionStorage.getItem('nook_privkey') && sessionStorage.getItem('nook_pubkey'));
-      const hasLocalKeys = !!(localStorage.getItem('nook_privkey') && localStorage.getItem('nook_pubkey'));
-      const hasCryptoPassword = !!localStorage.getItem('nook_crypto_key');
+      const hasPlaintextKeys = !!(
+        sessionStorage.getItem('nook_privkey') || sessionStorage.getItem('nook_pubkey') ||
+        localStorage.getItem('nook_privkey') || localStorage.getItem('nook_pubkey')
+      );
 
-      // Vérifier IndexedDB (storeKeysInIndexedDB)
-      let hasIndexedDB = false;
+      let dbFound = false;
+      let keysCount = 0;
+      let e2eRecord: Record<string, unknown> | null = null;
+      // L'userId stocké dans IndexedDB est l'UUID interne de l'utilisateur
+      // (lu dans localStorage 'nook_user'), pas le nom de login.
+      const currentUserId = (() => {
+        try {
+          return (JSON.parse(localStorage.getItem('nook_user') || '{}') as { id?: string }).id || null;
+        } catch {
+          return null;
+        }
+      })();
+
       try {
         const dbs = await indexedDB.databases();
-        hasIndexedDB = dbs.some(db => db.name?.includes('nook') || db.name?.includes('crypto'));
-      } catch { /* ignore */ }
+        const db = dbs.find(d => d.name?.toLowerCase() === 'nookcrypto');
+        if (db) {
+          dbFound = true;
+          const opened = await new Promise<IDBDatabase>((resolve, reject) => {
+            const req = indexedDB.open(db.name!);
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+          });
+          try {
+            if (opened.objectStoreNames.contains('keys')) {
+              const tx = opened.transaction('keys', 'readonly');
+              const count = await new Promise<number>((resolve, reject) => {
+                const req = tx.objectStore('keys').count();
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+              });
+              keysCount = count;
 
-      return {
-        hasSessionKeys,
-        hasLocalKeys,
-        hasCryptoPassword,
-        hasIndexedDB,
-        ready: hasSessionKeys || hasLocalKeys,
-      };
+              const getAll = await new Promise<any[]>((resolve, reject) => {
+                const req = tx.objectStore('keys').getAll();
+                req.onsuccess = () => resolve(req.result as any[]);
+                req.onerror = () => reject(req.error);
+              });
+              e2eRecord =
+                getAll.find((k: any) => k.userId === currentUserId) ??
+                getAll.find((k: any) => k.schemaVersion === 2) ??
+                null;
+            }
+          } finally {
+            opened.close();
+          }
+        }
+      } catch { /* IndexedDB indisponible → échouera plus bas avec un message clair */ }
+
+      return { dbFound, keysCount, e2eRecord, hasPlaintextKeys };
     });
 
     console.log('Crypto status:', cryptoStatus);
 
-    // Au moins un moyen de stockage E2EE doit être actif
-    expect(cryptoStatus.ready || cryptoStatus.hasIndexedDB).toBe(true);
-    console.log('✅ E2EE crypto initialized');
+    // IndexedDB 'NookCrypto' ouverte avec une clé pour e2e_ci (schéma V2)
+    expect(cryptoStatus.dbFound, "IndexedDB 'NookCrypto' absente").toBe(true);
+    expect(cryptoStatus.e2eRecord, "Aucune clé pour l'utilisateur courant dans IndexedDB 'NookCrypto'/keys").not.toBeNull();
+    expect((cryptoStatus.e2eRecord as any).schemaVersion).toBe(2);
+    expect((cryptoStatus.e2eRecord as any).publicKeyB64).toBeTruthy();
+    expect((cryptoStatus.e2eRecord as any).encryptedPrivKeyB64).toBeTruthy();
+    // Aucune clé privée/publique en clair (retiré par DT-01 B2)
+    expect(cryptoStatus.hasPlaintextKeys).toBe(false);
+    console.log('✅ E2EE crypto initialized (IndexedDB NookCrypto)');
   });
 
   test('E2EE: Send encrypted message', async ({ page }) => {
