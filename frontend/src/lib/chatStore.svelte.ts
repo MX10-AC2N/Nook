@@ -93,13 +93,57 @@ export const messagesStore = writable<ChatMessage[]>([]);
 let _cryptoReadyInterval: ReturnType<typeof setInterval> | null = null;
 let _cryptoReadyAttempts = 0;
 const _CRYPTO_READY_MAX_ATTEMPTS = 600; // 10 minutes à 1s d'intervalle
-const _FAILED_DECRYPT_IDS = new Set<string>(); // Messages définitivement en échec
+const _FAILED_DECRYPT_IDS = new Set<string>(); // Messages en échec définitif (après N tentatives)
 let _messagesReloaded = false; // Indique si on a rechargé les messages serveur après restauration crypto
 let _wasCryptoReady = false; // Track crypto ready state for reactive effect
 // Track optimistic message updates to preserve them during reload
 const _optimisticPlaintext = new Map<string, { content: string; encrypted: boolean }>();
 
-async function _decryptAllIfReady(): Promise<void> {
+// ── Éditions WS en attente de déchiffrement ─────────────────────────────────
+// Quand un message_edited WS arrive alors que les clés/groupe ne sont pas encore
+// disponibles, ou que le déchiffrement échoue transitoirement, on conserve la
+// NOUVELLE ENVELOPPE (ciphertext réel + nonce + versions) dans cette map plutôt
+// que d'écraser l'affichage par un placeholder. Le retry 1 s
+// (_decryptAllIfReady) déchiffre l'enveloppe en attente et, si la clé devient
+// disponible, applique le nouveau plaintext sans reload.
+interface PendingEditEnvelope {
+  ciphertext: string;
+  nonce: string;
+  group_key_version: number | null;
+  sender_key_version: number | null;
+  edited_at: number;
+  sender_public_key: string | null;
+}
+const _pendingEdits = new Map<string, PendingEditEnvelope>();
+const _decryptRetryAt = new Map<string, number>();
+const _decryptAttempts = new Map<string, number>();
+const _DECRYPT_RETRY_FAST_MS = 2_000;
+const _DECRYPT_RETRY_SLOW_MS = 30_000;
+const _DECRYPT_MAX_ATTEMPTS = 30;
+
+function _scheduleDecryptRetry(id: string, now: number): boolean {
+  const attempts = (_decryptAttempts.get(id) ?? 0) + 1;
+  _decryptAttempts.set(id, attempts);
+  const delay = attempts <= 3 ? _DECRYPT_RETRY_FAST_MS : _DECRYPT_RETRY_SLOW_MS;
+  _decryptRetryAt.set(id, now + delay);
+  if (attempts >= _DECRYPT_MAX_ATTEMPTS) {
+    // Au-delà de N tentatives, l'échec est définitif tant que le cryptoStore
+    // n'est pas (re)prêt : le message reste chiffré (lock honnête, aucun
+    // placeholder texte). La transition ready réinitialise le compteur et
+    // permet la reprise si la clé arrive plus tard.
+    _FAILED_DECRYPT_IDS.add(id);
+    return false;
+  }
+  return true;
+}
+
+function _resetDecryptRetryState(): void {
+  _decryptRetryAt.clear();
+  _decryptAttempts.clear();
+  _FAILED_DECRYPT_IDS.clear();
+}
+
+export async function _decryptAllIfReady(): Promise<void> {
   console.log('[Chat] _decryptAllIfReady called, cryptoStore.ready=', cryptoStore.ready, 'hasKeys=', hasKeys(), '_messagesReloaded=', _messagesReloaded);
   // B1/W1 : quand le déverrouillage E2EE réussit, l'avertissement d'envoi
   // bloqué n'est plus valide. On ne l'efface que sur la transition
@@ -109,6 +153,9 @@ async function _decryptAllIfReady(): Promise<void> {
   _wasCryptoReady = readyNow;
   if (readyNow && !wasReady) {
     chatStore.e2eeWarning = null;
+    // Clés/groupe redevient dispo : on reprend immédiatement les messages en
+    // échec et les éditions en attente (recovery sans reload).
+    _resetDecryptRetryState();
   }
   if (!readyNow) { console.log('[Chat] cryptoStore not ready or no keys, returning'); return; }
 
@@ -143,34 +190,102 @@ async function _decryptAllIfReady(): Promise<void> {
   }
 
   const msgs = get(messagesStore);
-  const encrypted = msgs.filter(m => m.encrypted && m.nonce && m.sender_public_key && !_FAILED_DECRYPT_IDS.has(m.id));
+  const now = Date.now();
+  let dirty = false;
+
+  // 1) Éditions WS en attente : on déchiffre la NOUVELLE enveloppe (ciphertext
+  // réel + nonce + versions) avec la clé courante. En cas d'échec, on ne touche
+  // ni à l'affichage ni au ciphertext existant : on retentera plus tard.
+  for (const [id, pending] of Array.from(_pendingEdits.entries())) {
+    const msg = msgs.find(m => m.id === id);
+    if (!msg) {
+      // Message supprimé / conversation rechargeée : on abandonne l'enveloppe.
+      _pendingEdits.delete(id);
+      _decryptRetryAt.delete(id);
+      _decryptAttempts.delete(id);
+      continue;
+    }
+    if ((_decryptRetryAt.get(id) ?? 0) > now) continue;
+    if (!pending.nonce) {
+      // Enveloppe invalide (pas de nonce) : rien à déchiffrer, on abandonne.
+      _pendingEdits.delete(id);
+      _decryptRetryAt.delete(id);
+      _decryptAttempts.delete(id);
+      continue;
+    }
+    try {
+      const plaintext = await decryptMessage({
+        messageId: id,
+        conversationId: msg.conversation_id,
+        ciphertext: pending.ciphertext,
+        nonce: pending.nonce,
+        senderPubkeyB64: pending.sender_public_key || msg.sender_public_key || '',
+        senderKeyVersion: pending.sender_key_version ?? undefined,
+        groupKeyVersion: pending.group_key_version ?? undefined,
+      });
+      messagesStore.update(msgs => msgs.map(m => m.id === id ? {
+        ...m,
+        content: plaintext,
+        encrypted: false,
+        nonce: pending.nonce,
+        group_key_version: pending.group_key_version,
+        sender_key_version: pending.sender_key_version,
+        edited_at: pending.edited_at,
+      } : m));
+      _pendingEdits.delete(id);
+      _decryptRetryAt.delete(id);
+      _decryptAttempts.delete(id);
+      _FAILED_DECRYPT_IDS.delete(id);
+      dirty = true;
+      console.log('[Chat] Édition WS différée déchiffrée pour msg', id.slice(0, 8));
+    } catch (e) {
+      // On conserve l'affichage courant (plaintext historique ou ciphertext
+      // existant) et l'enveloppe en attente : retentera dans 2 s puis 30 s.
+      if (!_scheduleDecryptRetry(id, now)) {
+        // Échec définitif : on abandonne l'enveloppe en attente, on garde
+        // l'affichage courant (jamais de placeholder). Un reload récupérera
+        // l'état serveur.
+        _pendingEdits.delete(id);
+        _decryptRetryAt.delete(id);
+        _decryptAttempts.delete(id);
+      }
+      console.warn('[Chat] Déchiffrement différé impossible (retry)', id, e);
+    }
+  }
+
+  // 2) Messages chiffrés classiques (loadMessages, nouvelles messages…)
+  // On relit le store : le bloc 1 peut avoir remplacé des messages via update.
+  const currentMsgs = get(messagesStore);
+  const encrypted = currentMsgs.filter(m => m.encrypted && m.nonce && m.sender_public_key && !_FAILED_DECRYPT_IDS.has(m.id));
   console.log('[Chat] _decryptAllIfReady: found', encrypted.length, 'encrypted messages to decrypt (failed:', _FAILED_DECRYPT_IDS.size, ')');
 
-  try {
-    for (const msg of encrypted) {
-      try {
-        msg.content = await decryptMessage({
-          messageId: msg.id, conversationId: msg.conversation_id,
-          ciphertext: msg.content, nonce: msg.nonce!,
-          senderPubkeyB64: msg.sender_public_key || '',
-          senderKeyVersion: msg.sender_key_version || undefined,
-          groupKeyVersion: msg.group_key_version || undefined,
-        });
-        msg.encrypted = false;
-        console.log('[Chat] Decrypt SUCCESS (2nd pass) for msg', msg.id.slice(0,8));
-      } catch (e) {
-        console.error('[Chat] Erreur déchiffrement message', msg.id, e);
-        _FAILED_DECRYPT_IDS.add(msg.id);
-        msg.content = '🔒 Message chiffré (clé indisponible)';
-        msg.encrypted = false;
-        msg.nonce = null;
-        msg.sender_public_key = null;
-      }
+  for (const msg of encrypted) {
+    if ((_decryptRetryAt.get(msg.id) ?? 0) > now) continue;
+    try {
+      msg.content = await decryptMessage({
+        messageId: msg.id, conversationId: msg.conversation_id,
+        ciphertext: msg.content, nonce: msg.nonce!,
+        senderPubkeyB64: msg.sender_public_key || '',
+        senderKeyVersion: msg.sender_key_version || undefined,
+        groupKeyVersion: msg.group_key_version || undefined,
+      });
+      msg.encrypted = false;
+      _decryptRetryAt.delete(msg.id);
+      _decryptAttempts.delete(msg.id);
+      _FAILED_DECRYPT_IDS.delete(msg.id);
+      dirty = true;
+      console.log('[Chat] Decrypt SUCCESS (2nd pass) for msg', msg.id.slice(0,8));
+    } catch (e) {
+      // ❌ NE PAS remplacer content/encrypted par un placeholder : on garde le
+      // ciphertext réel (l'UI affiche un lock, pas du texte factice) et on
+      // retentera plus tard. _FAILED_DECRYPT_IDS n'est ajouté qu'après N
+      // tentatives et est vidé à la transition crypto ready.
+      _scheduleDecryptRetry(msg.id, now);
+      console.error('[Chat] Erreur déchiffrement message (retry)', msg.id, e);
     }
-    messagesStore.set([...msgs]);
-  } catch (e) {
-    console.error('[Chat] Erreur import cryptoStore', e);
   }
+
+  if (dirty) messagesStore.set([...currentMsgs]);
 }
 
 function _stopCryptoReadyListener(): void {
@@ -330,7 +445,24 @@ function _stopHeartbeat(): void {
   }
 }
 
-function _handleWsMessage(msg: Record<string, unknown>): void {
+/** Récupère un message complet (ciphertext + nonce + versions + sender_public_key)
+  * depuis le serveur, sans recharger toute la conversation. Utilisé après un
+  * échec de déchiffrement WS pour resynchroniser l'enveloppe canonique. */
+async function fetchMessageEnvelope(conversationId: string, messageId: string): Promise<ChatMessage | null> {
+  try {
+    const res = await fetch(`/api/conversations/${conversationId}/messages/${messageId}`, {
+      credentials: 'include',
+      cache: 'no-store',
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as ChatMessage;
+  } catch (e) {
+    console.warn('[Chat] fetchMessageEnvelope échec', messageId, e);
+    return null;
+  }
+}
+
+export function _handleWsMessage(msg: Record<string, unknown>): void {
   const type = msg.type as string | undefined;
 
   // Heartbeat: respond to ping with pong
@@ -375,6 +507,11 @@ function _handleWsMessage(msg: Record<string, unknown>): void {
     const senderKeyVersion = (msg.sender_key_version as number | null) ?? null;
     const editedAt = msg.edited_at as number;
 
+    // Le message doit exister dans la conversation ouverte (sinon on ignore :
+    // un édition d'une autre conversation ne doit pas apparaître ici).
+    const current = get(messagesStore).find(m => m.id === id);
+    if (!current) return;
+
     const apply = (plaintext: string) => {
       messagesStore.update(msgs => msgs.map(m => m.id === id ? {
         ...m,
@@ -385,58 +522,119 @@ function _handleWsMessage(msg: Record<string, unknown>): void {
         sender_key_version: senderKeyVersion,
         edited_at: editedAt,
       } : m));
+      // Enveloppe appliquée : plus rien à retry.
+      _pendingEdits.delete(id);
+      _decryptRetryAt.delete(id);
+      _decryptAttempts.delete(id);
+      _FAILED_DECRYPT_IDS.delete(id);
     };
 
-    // Le message doit exister dans la conversation ouverte (sinon on ignore :
-    // un édition d'une autre conversation ne doit pas apparaître ici).
-    const idx = get(messagesStore).findIndex(m => m.id === id);
-    if (idx === -1) return;
-
     if (!encrypted) {
+      // Édition en clair : le champ content reçu EST le nouveau contenu en clair.
       apply(ciphertext);
       return;
     }
 
-    const current = get(messagesStore)[idx];
-    if (cryptoStore.ready && hasKeys() && nonce) {
+    if (!nonce) {
+      // Message chiffré sans nonce : enveloppe invalide, on ne touche à rien
+      // (le client récupérera l'état serveur au prochain chargement/reload).
+      console.warn('[WS] message_edited chiffré sans nonce — ignoré', id);
+      return;
+    }
+
+    // Enveloppe reçue : on la conserve tel quel pour retry (jamais de placeholder).
+    const envelope: PendingEditEnvelope = {
+      ciphertext,
+      nonce,
+      group_key_version: groupKeyVersion,
+      sender_key_version: senderKeyVersion,
+      edited_at: editedAt,
+      sender_public_key: current.sender_public_key,
+    };
+
+    const attemptDecrypt = async (env: PendingEditEnvelope): Promise<boolean> => {
+      try {
+        const plaintext = await decryptMessage({
+          messageId: id,
+          conversationId: convId,
+          ciphertext: env.ciphertext,
+          nonce: env.nonce,
+          senderPubkeyB64: env.sender_public_key || current.sender_public_key || '',
+          senderKeyVersion: env.sender_key_version ?? undefined,
+          groupKeyVersion: env.group_key_version ?? undefined,
+        });
+        apply(plaintext);
+        return true;
+      } catch (e) {
+        console.warn('[WS] Échec déchiffrement du message édité', id, e);
+        return false;
+      }
+    };
+
+    if (cryptoStore.ready && hasKeys()) {
       // Traitement asynchrone (déchiffrement) : on n'attend pas dans le handler WS synchrone.
       void (async () => {
-        try {
-          const plaintext = await decryptMessage({
-            messageId: id,
-            conversationId: convId,
-            ciphertext,
-            nonce,
-            senderPubkeyB64: current.sender_public_key || '',
-            senderKeyVersion: senderKeyVersion ?? undefined,
-            groupKeyVersion: groupKeyVersion ?? undefined,
-          });
-          apply(plaintext);
-        } catch (e) {
-          // On met à jour les enveloppes mais on garde l'affichage courant :
-          // _decryptAllIfReady retentera si le message reste marqué chiffré.
-          console.warn('[WS] Échec déchiffrement du message édité', id, e);
-          messagesStore.update(msgs => msgs.map(m => m.id === id ? {
-            ...m,
-            nonce,
-            group_key_version: groupKeyVersion,
-            sender_key_version: senderKeyVersion,
-            edited_at: editedAt,
-          } : m));
+        if (await attemptDecrypt(envelope)) return;
+
+        // Échec : on n'écrasait ni l'affichage (plaintext courant) ni le
+        // ciphertext existant. On mémorise la nouvelle enveloppe pour retry
+        // sans reload, et on la relit côté serveur pour garantir qu'on a bien
+        // l'enveloppe canonique (le WS peut être décalé/dupliqué).
+        _pendingEdits.set(id, envelope);
+        _decryptRetryAt.delete(id);
+        _decryptAttempts.delete(id);
+        const fresh = await fetchMessageEnvelope(convId, id);
+        if (fresh) {
+          if (!fresh.encrypted && fresh.content) {
+            // Le serveur a en fait le message en clair : on applique directement.
+            apply(fresh.content);
+            return;
+          }
+          if (fresh.nonce) {
+            _pendingEdits.set(id, {
+              ciphertext: fresh.content,
+              nonce: fresh.nonce,
+              group_key_version: fresh.group_key_version,
+              sender_key_version: fresh.sender_key_version,
+              edited_at: fresh.edited_at ?? editedAt,
+              sender_public_key: fresh.sender_public_key ?? current.sender_public_key,
+            });
+          } else {
+            // Réponse serveur sans nonce (message non chiffré/incohérent) :
+            // on garde l'enveloppe WS plutôt que de perdre le ciphertext.
+            _pendingEdits.set(id, envelope);
+          }
         }
+        _scheduleDecryptRetry(id, Date.now());
       })();
-    } else {
-      // Crypto non prêt : on expose le message comme chiffré avec les NOUVELLES
-      // enveloppes, pour que _decryptAllIfReady le déchiffre au prochain passage.
+      return;
+    }
+
+    // Crypto non prêt : on ne perd jamais le ciphertext.
+    if (current.encrypted && nonce) {
+      // Le message était chiffré : on remplace son enveloppe par la nouvelle
+      // (vraie donnée, pas un placeholder) ; l'UI affiche le lock et
+      // _decryptAllIfReady le déchiffrera au déverrouillage.
       messagesStore.update(msgs => msgs.map(m => m.id === id ? {
         ...m,
-        content: '🔒 Message chiffré (clé indisponible)',
+        content: ciphertext,
         encrypted: true,
         nonce,
         group_key_version: groupKeyVersion,
         sender_key_version: senderKeyVersion,
         edited_at: editedAt,
       } : m));
+      _pendingEdits.delete(id);
+      _decryptRetryAt.delete(id);
+      _decryptAttempts.delete(id);
+      _FAILED_DECRYPT_IDS.delete(id);
+    } else {
+      // Le message était déchiffré en session (affichage en clair) : on garde
+      // cet affichage et on met la nouvelle enveloppe en attente pour le
+      // déverrouillage (champ séparé — aucun ciphertext perdu).
+      _pendingEdits.set(id, envelope);
+      _decryptRetryAt.delete(id);
+      _decryptAttempts.delete(id);
     }
     return;
   }
@@ -775,7 +973,7 @@ export async function loadMoreMessages(conversationId: string): Promise<void> {
 // -----------------------------------------------------------------
 
 /** Construit le body chiffré (format group V2 ou format legacy par destinataire). */
-function buildEncryptedBody(
+export function buildEncryptedBody(
   enc: Awaited<ReturnType<typeof encryptMessage>>,
   replyToId?: string | null
 ): Record<string, unknown> {
@@ -787,6 +985,11 @@ function buildEncryptedBody(
     // Format ancien : encrypted_keys (DMs, groupes normaux)
     body = { content: enc.ciphertext, encrypted: true, nonce: enc.nonce, encrypted_keys: enc.encryptedKeys };
   }
+  // F3 (DT-05) : version de la clé de l'expéditeur. Sans elle, le backend
+  // défaut 1 et archiverait une enveloppe v1 alors que le message est chiffré
+  // avec la clé privée courante après rotation. Le backend persiste cette
+  // valeur dans message_keys.sender_key_version et la renvoie dans la liste.
+  body.sender_key_version = cryptoStore.currentKeyVersion;
   if (replyToId) body.reply_to_id = replyToId;
   return body;
 }

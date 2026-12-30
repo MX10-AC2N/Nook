@@ -782,51 +782,25 @@ struct MsgMeta { sender_id: String }
         (None, std::collections::HashMap::new(), 1i32, None)
     };
 
-    // Mise à jour atomique du contenu + des métadonnées de chiffrement.
-    // `content` est le ciphertext quand `encrypted = true` (jamais le clair en base pour un message chiffré).
-    if sqlx::query(
-        "UPDATE messages
-            SET content = ?, nonce = ?, encrypted = ?, group_key_version = ?, edited_at = ?
-          WHERE id = ?",
-    )
-    .bind(&content)
-    .bind(if encrypted { nonce.as_deref() } else { None })
-    .bind(encrypted)
-    .bind(if encrypted { group_key_version } else { None })
-    .bind(now)
-    .bind(&msg_id)
-    .execute(&state.db)
-    .await
-    .is_err()
+    // Mise à jour ATOMIQUE du contenu + des métadonnées de chiffrement ET des
+    // enveloppes de session (UPDATE + DELETE + INSERT dans une transaction).
+    // Si l'INSERT des enveloppes échoue, tout est rollé back : le message reste
+    // à l'ancien ciphertext/nonce (pas de ciphertext sans clés) et le client
+    // reçoit un 500 sans écriture partielle.
+    let edit = crate::e2ee::MessageEditUpdate {
+        msg_id: &msg_id,
+        content: &content,
+        encrypted,
+        nonce: nonce.as_deref(),
+        group_key_version,
+        sender_key_version,
+        encrypted_keys: &encrypted_keys,
+        edited_at: now,
+    };
+    if let Err(e) = crate::e2ee::apply_message_edit_atomic(&state.db, &edit).await
     {
+        tracing::error!(error = %e, msg_id = %msg_id, "Édition: échec transactionnelle (rollback)");
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Erreur DB"}))).into_response();
-    }
-
-    // Les enveloppes de session chiffrées sont liées au ciphertext : après une
-    // re-chiffrement, les anciennes sont invalides. On les remplace intégralement.
-    // (En format V2 groupe, il n'y a pas d'enveloppes par destinataire : on nettoie
-    // simplement les éventuelles résiduelles d'un format legacy antérieur.)
-    sqlx::query("DELETE FROM message_keys WHERE message_id = ?")
-        .bind(&msg_id)
-        .execute(&state.db)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, msg_id = %msg_id, "Édition: échec du nettoyage des enveloppes");
-        })
-        .ok();
-
-    if encrypted && !encrypted_keys.is_empty() {
-        if let Err(e) = crate::e2ee::store_message_keys(
-            &state.db,
-            &msg_id,
-            &encrypted_keys,
-            sender_key_version,
-        )
-        .await
-        {
-            tracing::error!(error = %e, msg_id = %msg_id, "Édition: échec stockage des enveloppes");
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Erreur DB (enveloppes)"}))).into_response();
-        }
     }
 
     // WS : les autres clients (et l'expéditeur) reçoivent le NOUVEAU ciphertext
@@ -855,6 +829,60 @@ struct MsgMeta { sender_id: String }
         "sender_key_version": sender_key_version,
         "edited_at": now,
     })).into_response()
+}
+
+// ── GET /api/conversations/{conv_id}/messages/{msg_id} ─────────────────────
+// Récupère un message complet (ciphertext + nonce + versions + sender_public_key)
+// sans recharger toute la conversation. Utilisé par le client après un échec de
+// déchiffrement WS pour resynchroniser l'enveloppe canonique (F2).
+pub async fn get_message(
+    State(state): State<Arc<crate::SharedState>>,
+    Extension(CurrentUser(user)): Extension<CurrentUser>,
+    Path((conv_id, msg_id)): Path<(String, String)>,
+) -> Result<Json<MessageWithSender>, StatusCode> {
+    let is_member: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM conversation_participants WHERE conversation_id = ? AND user_id = ?",
+    )
+    .bind(&conv_id)
+    .bind(&user.id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    if is_member.0 == 0 {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let message: Option<MessageWithSender> = sqlx::query_as(
+        "SELECT
+            m.id, m.conversation_id, m.sender_id,
+            COALESCE(u.name, u.username) AS sender_name,
+            u.avatar_style AS sender_avatar_style,
+            u.avatar_seed AS sender_avatar_seed,
+            u.public_key AS sender_public_key,
+            (SELECT mk.sender_key_version FROM message_keys mk WHERE mk.message_id = m.id LIMIT 1) AS sender_key_version,
+            m.content, m.message_type, m.file_id,
+            m.encrypted, m.nonce, m.group_key_version, m.timestamp, m.created_at, m.edited_at,
+            m.reply_to_id,
+            COALESCE(ru.name, ru.username) AS reply_to_sender_name,
+            rm.content AS reply_to_content,
+            rm.message_type AS reply_to_message_type,
+            rm.file_id AS reply_to_file_id,
+            rm.nonce AS reply_to_nonce,
+            rm.encrypted AS reply_to_encrypted
+         FROM messages m
+         LEFT JOIN users u ON u.id = m.sender_id
+         LEFT JOIN messages rm ON m.reply_to_id = rm.id
+         LEFT JOIN users ru ON rm.sender_id = ru.id
+         WHERE m.id = ? AND m.conversation_id = ?",
+    )
+    .bind(&msg_id)
+    .bind(&conv_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    message.map(Json).ok_or(StatusCode::NOT_FOUND)
 }
 
 // ── DELETE /api/conversations/{conv_id}/messages/{msg_id} ──────────────────
