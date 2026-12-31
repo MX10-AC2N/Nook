@@ -55,7 +55,8 @@ interface GroupKeyEntry {
 }
 
 interface MyKeyResponse {
-  encryptedKey: string;
+  // Le backend (backend/src/e2ee.rs::MyKeyResponse) sérialise en snake_case.
+  encrypted_key: string;
   keyVersion: number;
   userKeyVersion?: number;
 }
@@ -121,13 +122,13 @@ export class E2EE {
     if (cached) return cached.key;
 
     const na = await ensureSodium();
-    const data = await apiFetch<{ encryptedKey: string; keyVersion: number }>(
+    const data = await apiFetch<{ encrypted_key: string; keyVersion: number }>(
       `/conversations/${convoId}/my-key`
     );
 
     if (!this.myKeys) throw new Error('[e2ee] loadGroupKey: clés non chargées');
 
-    const sealed = na.from_base64(data.encryptedKey, na.base64_variants.ORIGINAL);
+    const sealed = na.from_base64(data.encrypted_key, na.base64_variants.ORIGINAL);
     const groupKey = na.crypto_box_seal_open(
       sealed,
       this.myKeys.publicKey,
@@ -170,23 +171,47 @@ export class E2EE {
     }
 
     // 1) La clé est déjà distribuée : on la récupère et on la déchiffre.
+    //    Une clé absente (404) ET une clé non déchiffrable avec la clé privée
+    //    courante (nouveau navigateur / clé de compte remplacée) déclenchent
+    //    tous deux la reprise plus bas. Seules les vraies erreurs réseau /
+    //    serveur sur /my-key (autre statut que 404) sont rethrowées : on ne
+    //    masque pas une panne serveur par une initialisation.
+    let existingKey: Uint8Array | null = null;
+    let existingVersion = 0;
+    let loadError: unknown = null;
     try {
       const data = await apiFetch<MyKeyResponse>(`/conversations/${convoId}/my-key`);
-      const sealed = na.from_base64(data.encryptedKey, na.base64_variants.ORIGINAL);
-      const key = na.crypto_box_seal_open(
+      const sealed = na.from_base64(data.encrypted_key, na.base64_variants.ORIGINAL);
+      existingKey = na.crypto_box_seal_open(
         sealed,
         this.myKeys.publicKey,
         this.myKeys.privateKey
       );
-      this.groupKeys.set(convoId, { key, version: data.keyVersion });
-      return key;
+      existingVersion = data.keyVersion;
     } catch (err) {
-      if (apiErrorStatus(err) !== 404) throw err;
+      loadError = err;
     }
 
-    // 2) Aucune clé pour cet utilisateur. Si la conversation n'a aucune
-    //    clé de groupe (404 metadata), on démarre à la version 1 ; sinon on
-    //    continue après la version active pour ne pas écraser une clé existante.
+    if (existingKey) {
+      this.groupKeys.set(convoId, { key: existingKey, version: existingVersion });
+      return existingKey;
+    }
+
+    if (
+      loadError &&
+      apiErrorStatus(loadError) !== undefined &&
+      apiErrorStatus(loadError) !== 404
+    ) {
+      throw loadError;
+    }
+
+    // 2) Aucune clé utilisable pour cet utilisateur. Si la conversation n'a
+    //    aucune clé de groupe (404 metadata), on démarre à la version 1 ; sinon
+    //    on continue après la version active pour ne pas écraser une clé existante.
+    //    Si la clé existait mais n'était pas déchiffrable (clé courante
+    //    incohérente), on republie une nouvelle version : le serveur applique
+    //    les droits (403 sur default_global pour un non-admin → envoi bloqué
+    //    avec un message explicite, aucun contournement).
     let version = 1;
     try {
       const meta = await apiFetch<GroupKeyMetadata>(

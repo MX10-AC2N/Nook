@@ -97,13 +97,14 @@ async function ensurePublicKey(
   password: string,
   postPath = '/help'
 ): Promise<void> {
+  // La vérification se fait depuis la page du membre (sa propre session) : le
+  // admin ne voit pas forcément la clé au moment où elle est enregistrée, et
+  // un reload peut régénérer la clé si le store IndexedDB n'est pas prêt.
   const has = async () => {
-    const res = await apiCall(adminPage, 'GET', '/api/auth/public-keys?conversation_id=default_global');
-    return (res.body ?? []).some((k: any) => k.username === username);
+    const res = await apiCall(memberPage, 'GET', '/api/auth/public-keys?conversation_id=default_global');
+    return (res.body ?? []).some((k: any) => k.username === username && k.public_key);
   };
-  // On vérifie la clé AVANT de quitter le chat (la navigation /help peut
-  // interrompre l'enregistrement asynchrone de la clé publique).
-  const waitReady = async (timeout = 20000) => {
+  const waitReady = async (timeout = 30000) => {
     const start = Date.now();
     while (Date.now() - start < timeout) {
       if (await has()) return true;
@@ -115,10 +116,17 @@ async function ensurePublicKey(
     await memberPage.goto(postPath);
     return;
   }
-  await loginMember(memberPage, username, password);
-  if (await waitReady()) {
-    await memberPage.goto(postPath);
-    return;
+  // Si la page n'est pas authentifiée, se reconnecter (le login relance
+  // unlockCrypto/registration). Sinon on n'intervient pas : un reload
+  // pourrait régénérer une nouvelle paire de clés et désynchroniser le membre
+  // de la clé de groupe déjà distribuée.
+  const onLoginPage = new URL(memberPage.url()).pathname.startsWith('/login');
+  if (onLoginPage) {
+    await loginMember(memberPage, username, password);
+    if (await waitReady()) {
+      await memberPage.goto(postPath);
+      return;
+    }
   }
   throw new Error(`Clé publique de ${username} absente après re-login`);
 }
@@ -203,6 +211,13 @@ test.describe('E2EE groupe — init/distribution clé (t_85553447)', () => {
     await loginMember(botPage, 'hermes-bot', BOT_PASS);
     await ensurePublicKey(adminPage, botPage, 'hermes-bot', BOT_PASS, '/help');
 
+    // e2e_ci doit être connecté (clé publique enregistrée) AVANT la création
+    // du groupe, sinon la clé distribuée ne le couvre pas et son envoi échoue.
+    const memberCtx = await browser.newContext();
+    const memberPage = await memberCtx.newPage();
+    await loginMember(memberPage, 'e2e_ci', E2E_PASS);
+    await ensurePublicKey(adminPage, memberPage, 'e2e_ci', E2E_PASS, '/help');
+
     await adminPage.locator('.btn-new-conv').click();
     await adminPage.locator('.modal').waitFor({ state: 'visible', timeout: 10000 });
     await adminPage.locator('.user-item', { hasText: '@e2e_ci' }).click();
@@ -230,9 +245,7 @@ test.describe('E2EE groupe — init/distribution clé (t_85553447)', () => {
     const msg3 = `E2E new group ${Date.now()}`;
     await sendAndExpect(adminPage, msg3);
 
-    const memberCtx = await browser.newContext();
-    const memberPage = await memberCtx.newPage();
-    await loginMember(memberPage, 'e2e_ci', E2E_PASS);
+    // memberPage est déjà connecté (clé enregistrée avant la création).
     await memberPage.goto(`/chat?conv=${convId}`);
     await memberPage.locator('.message-input').first().waitFor({ state: 'visible', timeout: 20000 });
 
@@ -253,6 +266,13 @@ test.describe('E2EE groupe — init/distribution clé (t_85553447)', () => {
     const adminPage = await adminCtx.newPage();
     await loginAdmin(adminPage);
 
+    // e2e_ci connecté AVANT la création du DM : sa clé publique courante
+    // doit être couverte par la distribution (sinon son envoi échoue).
+    const memberCtx = await browser.newContext();
+    const memberPage = await memberCtx.newPage();
+    await loginMember(memberPage, 'e2e_ci', E2E_PASS);
+    await ensurePublicKey(adminPage, memberPage, 'e2e_ci', E2E_PASS, '/help');
+
     // DM admin <-> e2e_ci : créé via l'UI avec un seul participant
     // (le chemin API avec participant_ids crée parfois une conv solo).
     await adminPage.locator('.btn-new-conv').click();
@@ -270,9 +290,7 @@ test.describe('E2EE groupe — init/distribution clé (t_85553447)', () => {
     await adminPage.locator('.message-input').first().waitFor({ state: 'visible', timeout: 20000 });
     await sendAndExpect(adminPage, msg5);
 
-    const memberCtx = await browser.newContext();
-    const memberPage = await memberCtx.newPage();
-    await loginMember(memberPage, 'e2e_ci', E2E_PASS);
+    // memberPage est déjà connecté (clé enregistrée avant la création du DM).
     await memberPage.goto(`/chat?conv=${dm.id}`);
     await memberPage.locator('.message-input').first().waitFor({ state: 'visible', timeout: 20000 });
     await expect(memberPage.locator('.message-content').filter({ hasText: msg5 }).first())
@@ -282,6 +300,62 @@ test.describe('E2EE groupe — init/distribution clé (t_85553447)', () => {
     await sendAndExpect(memberPage, msg6);
     await expect(adminPage.locator('.message-content').filter({ hasText: msg6 }).first())
       .toBeVisible({ timeout: 20000 });
+
+    await adminCtx.close();
+    await memberCtx.close();
+  });
+
+  test('regression setKeyPair : e2e_ci envoie dans default_global, persistant au reload', async ({ browser }) => {
+    // 1) Admin ET membre connectés AVANT l'init : la clé de groupe (v1, ou
+    //    republished vN si la clé admin a changé) doit couvrir les clés
+    //    courantes des deux, sinon un membre avec un nouveau navigateur
+    //    serait orphelin et son envoi serait bloqué (403).
+    const adminCtx = await browser.newContext();
+    const adminPage = await adminCtx.newPage();
+    await loginAdmin(adminPage);
+
+    const memberCtx = await browser.newContext();
+    const memberPage = await memberCtx.newPage();
+    await loginMember(memberPage, 'e2e_ci', E2E_PASS);
+    // Login UI = layout déverrouille E2EE avec le mot de passe compte ; le
+    // login API-first laisserait E2EE verrouillé. La clé publique du membre
+    // doit être sur le serveur AVANT la distribution de clé de groupe.
+    await ensurePublicKey(adminPage, memberPage, 'e2e_ci', E2E_PASS, '/help');
+
+    // Aucune requête ne doit porter le double préfixe /api/api (régression
+    // 2c8f4728 : apiFetch préfixe déjà /api).
+    const badRequests: string[] = [];
+    memberPage.on('request', (req) => {
+      if (req.url().includes('/api/api')) badRequests.push(req.url());
+    });
+
+    // 2) L'admin initialise/republie la clé de groupe : le premier envoi
+    //    déclenche ensureGroupKey (création v1 ou republique si la clé admin
+    //    a changé), en distribuant aux clés courantes (admin + e2e_ci).
+    const initMsg = `E2E init ${Date.now()}`;
+    await sendAndExpect(adminPage, initMsg);
+
+    const metaRes = await apiCall(adminPage, 'GET', '/api/conversations/default_global/group-key-metadata');
+    expect(metaRes.status, `group-key-metadata HTTP ${metaRes.status}`).toBe(200);
+    expect(metaRes.body.version).toBeGreaterThanOrEqual(1);
+
+    // 3) Envoi unique dans default_global depuis l'UI du membre.
+    const msg = `E2E group reload ${Date.now()}`;
+    await memberPage.goto('/chat?conv=default_global');
+    await memberPage.locator('.message-input').first().waitFor({ state: 'visible', timeout: 20000 });
+    await sendAndExpect(memberPage, msg);
+
+    // Visible côté admin (déchiffrement groupe).
+    await expect(adminPage.locator('.message-content').filter({ hasText: msg }).first())
+      .toBeVisible({ timeout: 20000 });
+
+    // 4) Reload : le message doit être rechargé et déchiffré depuis le serveur.
+    await memberPage.reload();
+    await memberPage.locator('.message-input').first().waitFor({ state: 'visible', timeout: 20000 });
+    await expect(memberPage.locator('.message-content').filter({ hasText: msg }).first())
+      .toBeVisible({ timeout: 20000 });
+
+    expect(badRequests, `requêtes /api/api interdites : ${badRequests.join(', ')}`).toEqual([]);
 
     await adminCtx.close();
     await memberCtx.close();
