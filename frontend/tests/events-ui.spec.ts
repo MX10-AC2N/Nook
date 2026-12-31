@@ -89,13 +89,13 @@ test.describe('Events UI — Calendar + Creation', () => {
   });
 
   test('API: List events', async ({ request }) => {
-    const login = await request.post(`${BASE}/api/auth/login`, {
+    const login = await request.post(`${BASE}/auth/login`, {
       data: { username: 'hermes-bot', password: 'Hermes2026!' },
     });
     expect(login.ok()).toBeTruthy();
 
     // Get events
-    const eventsRes = await request.get(`${BASE}/api/events`);
+    const eventsRes = await request.get(`${BASE}/events`);
     expect([200, 404]).toContain(eventsRes.status()); // 404 if not implemented
 
     if (eventsRes.ok()) {
@@ -108,7 +108,7 @@ test.describe('Events UI — Calendar + Creation', () => {
   });
 
   test('API: Create and delete event', async ({ request }) => {
-    const login = await request.post(`${BASE}/api/auth/login`, {
+    const login = await request.post(`${BASE}/auth/login`, {
       data: { username: 'hermes-bot', password: 'Hermes2026!' },
     });
     expect(login.ok()).toBeTruthy();
@@ -117,7 +117,7 @@ test.describe('Events UI — Calendar + Creation', () => {
     const tomorrow = new Date();
     tomorrow.setDate(tomorrow.getDate() + 1);
     
-    const createRes = await request.post(`${BASE}/api/events`, {
+    const createRes = await request.post(`${BASE}/events`, {
       data: {
         title: 'Playwright Test Event',
         date: tomorrow.toISOString().split('T')[0],
@@ -135,7 +135,7 @@ test.describe('Events UI — Calendar + Creation', () => {
 
       if (eventId) {
         // Delete event
-        const deleteRes = await request.delete(`${BASE}/api/events/${eventId}`);
+        const deleteRes = await request.delete(`${BASE}/events/${eventId}`);
         expect([200, 204, 404]).toContain(deleteRes.status());
         console.log('✅ Event created and deleted');
       }

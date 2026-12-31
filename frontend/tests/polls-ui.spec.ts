@@ -48,13 +48,13 @@ test.describe('Polls UI — Create + Vote', () => {
   });
 
   test('API: List polls', async ({ request }) => {
-    const login = await request.post(`${BASE}/api/auth/login`, {
+    const login = await request.post(`${BASE}/auth/login`, {
       data: { username: E2E_USER, password: E2E_PASS },
     });
     expect(login.ok()).toBeTruthy();
 
     // Get polls
-    const pollsRes = await request.get(`${BASE}/api/polls`);
+    const pollsRes = await request.get(`${BASE}/polls`);
     expect([200, 404]).toContain(pollsRes.status()); // 404 if not implemented
 
     if (pollsRes.ok()) {
@@ -67,13 +67,13 @@ test.describe('Polls UI — Create + Vote', () => {
   });
 
   test('API: Create and vote on poll', async ({ request }) => {
-    const login = await request.post(`${BASE}/api/auth/login`, {
+    const login = await request.post(`${BASE}/auth/login`, {
       data: { username: E2E_USER, password: E2E_PASS },
     });
     expect(login.ok()).toBeTruthy();
 
     // Create poll
-    const createRes = await request.post(`${BASE}/api/polls`, {
+    const createRes = await request.post(`${BASE}/polls`, {
       data: {
         question: 'Playwright test poll?',
         options: ['Option A', 'Option B', 'Option C'],
@@ -90,7 +90,7 @@ test.describe('Polls UI — Create + Vote', () => {
 
       if (pollId) {
         // Vote on poll
-        const voteRes = await request.post(`${BASE}/api/polls/${pollId}/vote`, {
+        const voteRes = await request.post(`${BASE}/polls/${pollId}/vote`, {
           data: { option_id: poll.options?.[0]?.id || 'option_0' },
         });
         expect([200, 204, 404]).toContain(voteRes.status());
@@ -100,7 +100,7 @@ test.describe('Polls UI — Create + Vote', () => {
         }
 
         // Close poll
-        const closeRes = await request.post(`${BASE}/api/polls/${pollId}/close`);
+        const closeRes = await request.post(`${BASE}/polls/${pollId}/close`);
         expect([200, 204, 404]).toContain(closeRes.status());
       }
     } else {
