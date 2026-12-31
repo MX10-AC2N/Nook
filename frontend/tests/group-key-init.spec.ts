@@ -18,12 +18,42 @@ const ADMIN_FINAL = 'AdminCI2026!2026';
 const E2E_PASS = 'E2eTest123!';
 const BOT_PASS = 'Hermes2026!';
 
+// Le rate limiter auth (défaut 5/min/IP côté backend) renvoie 429 quand la
+// suite enchaîne les logins (changement de mdp admin, bot, membre). On attend
+// le cooldown et on réessaie le même identifiant : cela ne masque pas un échec
+// d'identifiants (401/403 → false) ni un défaut E2EE (les assertions suivantes
+// échouent normalement).
+const LOGIN_429_MAX_ATTEMPTS = 3;
+const LOGIN_429_WAIT_MS = 8000;
+
+async function submitLoginForm(page: Page, username: string, password: string): Promise<boolean> {
+  for (let attempt = 0; attempt < LOGIN_429_MAX_ATTEMPTS; attempt++) {
+    await page.fill('#username', username);
+    await page.fill('#password', password);
+    const respPromise = page.waitForResponse(
+      (r) => r.url().includes('/auth/login') && r.request().method() === 'POST',
+      { timeout: 15000 }
+    );
+    await page.click('button[type="submit"]');
+    const resp = await respPromise;
+    if (resp.status() === 429) {
+      if (attempt < LOGIN_429_MAX_ATTEMPTS - 1) {
+        await page.waitForTimeout(LOGIN_429_WAIT_MS);
+        continue;
+      }
+      return false;
+    }
+    return resp.ok();
+  }
+  return false;
+}
+
 async function loginMember(page: Page, username: string, password: string): Promise<void> {
   await page.goto('/login');
   await page.waitForSelector('#username', { state: 'visible', timeout: 20000 });
-  await page.fill('#username', username);
-  await page.fill('#password', password);
-  await page.click('button[type="submit"]');
+  if (!(await submitLoginForm(page, username, password))) {
+    throw new Error(`Login ${username} échoué (429 persistant ou identifiants incorrects)`);
+  }
   await page.waitForURL('**/chat', { timeout: 20000 });
   await page.locator('.message-input').first().waitFor({ state: 'visible', timeout: 20000 });
 }
@@ -35,15 +65,7 @@ async function loginAdmin(page: Page): Promise<void> {
   // Envoie un login et attend la RÉPONSE serveur (pas un délai fixe :
   // unlockCrypto/Argon2 peut dépasser 1,5 s). Retourne true si le login OK.
   const submit = async (u: string, p: string): Promise<boolean> => {
-    await page.fill('#username', u);
-    await page.fill('#password', p);
-    const respPromise = page.waitForResponse(
-      (r) => r.url().includes('/auth/login') && r.request().method() === 'POST',
-      { timeout: 15000 }
-    );
-    await page.click('button[type="submit"]');
-    const resp = await respPromise;
-    if (!resp.ok()) return false;
+    if (!(await submitLoginForm(page, u, p))) return false;
     await page.waitForURL((url) => !url.pathname.startsWith('/login'), { timeout: 15000 });
     return true;
   };
