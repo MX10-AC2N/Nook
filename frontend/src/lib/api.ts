@@ -312,7 +312,11 @@ export async function apiFetch<T = unknown>(
     let detail = text;
     try { const j = JSON.parse(text); detail = j.message ?? j.error ?? text; }
     catch { /* body non JSON */ }
-    throw new Error(`API ${res.status} ${detail}`);
+    // On attache le statut HTTP : les couches métier (ex. e2ee) doivent
+    // distinguer 404 (clé absente → init possible) de 403 (droit refusé).
+    const err = new Error(`API ${res.status} ${detail}`);
+    (err as Error & { status?: number }).status = res.status;
+    throw err;
   }
   if (!text.trim()) return undefined as T;
   return JSON.parse(text) as T;
