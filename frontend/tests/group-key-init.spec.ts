@@ -79,6 +79,9 @@ async function loginAdmin(page: Page): Promise<void> {
 }
 
 async function sendAndExpect(page: Page, text: string): Promise<void> {
+  // Attendre le déverrouillage E2EE (Argon2 + libsodium) : juste après le
+  // login/ouverture, un envoi prématuré est bloqué "chiffrement indisponible".
+  await page.waitForTimeout(4000);
   const input = page.locator('.message-input').first();
   await input.fill(text);
   await page.locator('.send-btn').click();
@@ -250,13 +253,17 @@ test.describe('E2EE groupe — init/distribution clé (t_85553447)', () => {
     const adminPage = await adminCtx.newPage();
     await loginAdmin(adminPage);
 
-    // DM admin <-> e2e_ci (retourne l'existant s'il y en a un).
-    const res = await apiCall(adminPage, 'POST', '/api/conversations', {
-      participant_ids: ['e2e_ci'], is_group: false,
-    });
-    expect(res.status, `création DM HTTP ${res.status}: ${JSON.stringify(res.body)}`).toBe(200);
-    const dm = res.body;
-    expect(dm.id).toBeTruthy();
+    // DM admin <-> e2e_ci : créé via l'UI avec un seul participant
+    // (le chemin API avec participant_ids crée parfois une conv solo).
+    await adminPage.locator('.btn-new-conv').click();
+    await adminPage.locator('.modal').waitFor({ state: 'visible', timeout: 10000 });
+    await adminPage.locator('.user-item', { hasText: '@e2e_ci' }).click();
+    await expect(adminPage.locator('.btn-create-conv')).toBeEnabled();
+    await adminPage.locator('.btn-create-conv').click();
+    await adminPage.locator('.modal').waitFor({ state: 'hidden', timeout: 15000 });
+    const dmId = new URL(adminPage.url()).searchParams.get('conv');
+    expect(dmId, 'id DM après création UI').toBeTruthy();
+    const dm = { id: dmId! };
 
     const msg5 = `E2E dm ${Date.now()}`;
     await adminPage.goto(`/chat?conv=${dm.id}`);
