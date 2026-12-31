@@ -24,7 +24,7 @@
 import { apiFetch } from './api';
 
 // Lazy-loaded sodium via shared helper
-import { waitForSodium, isSodiumReady, getSodiumInstance } from './sodium.svelte.js';
+import { waitForSodium, getSodiumInstance } from './sodium.svelte.js';
 
 // Type Sodium — le type réel est fourni par @types/libsodium-wrappers
 // qui exporte chaque fonction individuellement. Pour nos appels asynchrones
@@ -95,7 +95,7 @@ export class E2EE {
 
     const na = await ensureSodium();
     const data = await apiFetch<{ encryptedKey: string; keyVersion: number }>(
-      `/api/conversations/${convoId}/my-key`
+      `/conversations/${convoId}/my-key`
     );
 
     if (!this.myKeys) throw new Error('[e2ee] loadGroupKey: clés non chargées');
@@ -142,7 +142,7 @@ export class E2EE {
       }
     }
 
-    await apiFetch(`/api/conversations/${convoId}/keys`, {
+    await apiFetch(`/conversations/${convoId}/keys`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ distributions, keyVersion: version }),
@@ -167,7 +167,7 @@ export class E2EE {
     const pub = na.from_base64(newMemberPubkeyB64, na.base64_variants.ORIGINAL);
     const sealed = na.crypto_box_seal(groupKey, pub);
 
-    await apiFetch(`/api/conversations/${convoId}/add-member-key`, {
+    await apiFetch(`/conversations/${convoId}/add-member-key`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -206,7 +206,7 @@ export class E2EE {
       }
     }
 
-    await apiFetch(`/api/conversations/${convoId}/keys`, {
+    await apiFetch(`/conversations/${convoId}/keys`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ distributions, keyVersion: version }),
