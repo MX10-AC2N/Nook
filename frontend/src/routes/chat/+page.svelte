@@ -25,6 +25,7 @@
     initCryptoListener,
   } from '$lib/chatStore';
   import type { ChatMessage } from '$lib/chatStore';
+  import { e2ee } from '$lib/e2ee';
   import { sanitizeHtml, highlightMentions } from '$lib/sanitize';
   import {
     recordingState,
@@ -756,6 +757,20 @@
       // Backend retourne Conversation direct (pas enveloppé)
       const newConv: Conv = await res.json();
       showNewConv = false;
+
+      // Distribution immédiate de la clé de groupe pour les nouveaux groupes.
+      // ensureGroupKey est idempotent (no-op si déjà distribuée). Sans cet
+      // appel, l'envoi fonctionne encore en format par destinataire, mais la
+      // clé de groupe resterait absente (bug t_85553447). L'échec est non
+      // bloquant : la création du groupe et l'envoi (format par destinataire)
+      // restent valables ; la clé sera réessayée au prochain envoi.
+      if (isGroup) {
+        try {
+          await e2ee.ensureGroupKey(newConv.id);
+        } catch (err) {
+          console.warn('[Chat] Distribution de clé de groupe impossible :', err);
+        }
+      }
 
       // Recharger la liste et sélectionner la nouvelle conv
       await loadConversations();

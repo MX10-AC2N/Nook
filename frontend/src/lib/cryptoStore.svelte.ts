@@ -160,6 +160,7 @@ export async function unlockCrypto(userId: string, password: string): Promise<bo
 
       // 5. Activer le store maintenant que la clé publique est sur le serveur
       _keyPair           = newKeyPair;
+      e2ee.setKeyPair(newKeyPair);
       cryptoStore.userId = userId;
       cryptoStore.ready  = true;
 
@@ -185,6 +186,7 @@ export async function unlockCrypto(userId: string, password: string): Promise<bo
 
     // Activer le store maintenant que la clé publique est garantie sur le serveur
     _keyPair           = kp;
+    e2ee.setKeyPair(kp);
     cryptoStore.userId = userId;
     cryptoStore.ready  = true;
 
@@ -220,6 +222,7 @@ export async function unlockCrypto(userId: string, password: string): Promise<bo
 // ─────────────────────────────────────────────────────────────────────────────
 export function lockCrypto(): void {
   _keyPair           = null;
+  e2ee.clear();
   cryptoStore.ready  = false;
   cryptoStore.userId = null;
   cryptoStore.error  = null;
@@ -259,6 +262,7 @@ export async function resetCrypto(userId: string, password: string): Promise<boo
 
     // 6. Activer le store seulement maintenant que la clé est persistée ET synchronisée
     _keyPair           = newKeyPair;
+    e2ee.setKeyPair(newKeyPair);
     cryptoStore.userId = userId;
     cryptoStore.ready  = true;
 
@@ -289,7 +293,11 @@ export async function encryptMessage(
 
   // Pour default_global, utiliser la group key
   if (conversationId === 'default_global') {
-    const groupKey = await e2ee.loadGroupKey(conversationId);
+    // Lazy init : si aucune clé de groupe n'est distribuée (premier envoi,
+    // ou groupe récemment créé), on la génère et la distribue à tous les
+    // membres. Sur default_global, seul un admin peut distribuer (backend) ;
+    // un non-admin reçoit une erreur explicite demandant l'init admin.
+    const groupKey = await e2ee.ensureGroupKey(conversationId);
     const version = e2ee.currentVersion(conversationId);
     const result = await encryptWithGroupKey(plaintext, groupKey);
     return { ...result, group_key_version: version };

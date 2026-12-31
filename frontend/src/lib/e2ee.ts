@@ -15,6 +15,7 @@
 // API publique maintenue pour compatibilité :
 //   e2ee.getGroupKey(convId)     → Uint8Array | undefined
 //   e2ee.loadGroupKey(convId)    → Promise<Uint8Array>
+//   e2ee.ensureGroupKey(convId)  → Promise<Uint8Array>  (lazy init + distribution)
 //   e2ee.currentVersion(convId)  → number
 //   e2ee.distributeGroupKey(convId, memberPubkeys)
 //   e2ee.addMemberToConversation(convId, newPubkeyB64, newUserId)
@@ -22,9 +23,10 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { apiFetch } from './api';
+import { fetchMemberPubkeys } from './crypto';
 
 // Lazy-loaded sodium via shared helper
-import { waitForSodium, isSodiumReady, getSodiumInstance } from './sodium.svelte.js';
+import { waitForSodium, getSodiumInstance } from './sodium.svelte.js';
 
 // Type Sodium — le type réel est fourni par @types/libsodium-wrappers
 // qui exporte chaque fonction individuellement. Pour nos appels asynchrones
@@ -50,6 +52,32 @@ export interface KeyPair {
 interface GroupKeyEntry {
   key: Uint8Array;
   version: number;
+}
+
+interface MyKeyResponse {
+  // Le backend (backend/src/e2ee.rs::MyKeyResponse) sérialise en snake_case.
+  encrypted_key: string;
+  keyVersion: number;
+  userKeyVersion?: number;
+}
+
+interface GroupKeyMetadata {
+  conversation_id: string;
+  version: number;
+  creator_id: string;
+  created_at: number;
+  recipient_count: number;
+  delivered_count: number;
+  pending_count: number;
+}
+
+/** Statut HTTP d'une erreur levée par apiFetch (attaché dans api.ts). */
+function apiErrorStatus(err: unknown): number | undefined {
+  if (err instanceof Error) {
+    const status = (err as Error & { status?: number }).status;
+    if (typeof status === 'number') return status;
+  }
+  return undefined;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -94,13 +122,13 @@ export class E2EE {
     if (cached) return cached.key;
 
     const na = await ensureSodium();
-    const data = await apiFetch<{ encryptedKey: string; keyVersion: number }>(
-      `/api/conversations/${convoId}/my-key`
+    const data = await apiFetch<{ encrypted_key: string; keyVersion: number }>(
+      `/conversations/${convoId}/my-key`
     );
 
     if (!this.myKeys) throw new Error('[e2ee] loadGroupKey: clés non chargées');
 
-    const sealed = na.from_base64(data.encryptedKey, na.base64_variants.ORIGINAL);
+    const sealed = na.from_base64(data.encrypted_key, na.base64_variants.ORIGINAL);
     const groupKey = na.crypto_box_seal_open(
       sealed,
       this.myKeys.publicKey,
@@ -108,6 +136,131 @@ export class E2EE {
     );
 
     this.groupKeys.set(convoId, { key: groupKey, version: data.keyVersion });
+    return groupKey;
+  }
+
+  /**
+   * Garantit qu'une clé de groupe est disponible pour convoId, en
+   * initialisant/distribuant la clé si elle est absente (lazy init).
+   *
+   * - Clé déjà distribuée : chargement depuis /my-key + déchiffrement local
+   *   (mise en cache, idempotent).
+   * - Clé absente pour l'utilisateur : on lit la version active serveur
+   *   (group-key-metadata, 404 si aucune), on génère une clé, on la scelle
+   *   pour chaque membre actif (/auth/public-keys) et on poste
+   *   /conversations/{id}/keys.
+   *
+   * Contrôle d'accès serveur respecté : sur default_global seul un admin
+   * peut distribuer/avancer la clé (require_creator côté backend). Un
+   * non-admin reçoit une erreur explicite demandant l'initialisation admin —
+   * aucun contournement du contrôle.
+   *
+   * Appelée par encryptMessage() pour default_global à l'envoi/édition
+   * (premier envoi d'un admin = initialisation + distribution). C'est le
+   * point d'enroulement de la fonction distributeGroupKey précédemment
+   * morte : elle reste l'API de distribution, ensureGroupKey l'utilise
+   * via le même endpoint /keys.
+   */
+  async ensureGroupKey(convoId: string): Promise<Uint8Array> {
+    const cached = this.groupKeys.get(convoId);
+    if (cached) return cached.key;
+
+    const na = await ensureSodium();
+    if (!this.myKeys) {
+      throw new Error('[e2ee] Clés personnelles non chargées — déverrouillez E2EE d\'abord.');
+    }
+
+    // 1) La clé est déjà distribuée : on la récupère et on la déchiffre.
+    //    Une clé absente (404) ET une clé non déchiffrable avec la clé privée
+    //    courante (nouveau navigateur / clé de compte remplacée) déclenchent
+    //    tous deux la reprise plus bas. Seules les vraies erreurs réseau /
+    //    serveur sur /my-key (autre statut que 404) sont rethrowées : on ne
+    //    masque pas une panne serveur par une initialisation.
+    let existingKey: Uint8Array | null = null;
+    let existingVersion = 0;
+    let loadError: unknown = null;
+    try {
+      const data = await apiFetch<MyKeyResponse>(`/conversations/${convoId}/my-key`);
+      const sealed = na.from_base64(data.encrypted_key, na.base64_variants.ORIGINAL);
+      existingKey = na.crypto_box_seal_open(
+        sealed,
+        this.myKeys.publicKey,
+        this.myKeys.privateKey
+      );
+      existingVersion = data.keyVersion;
+    } catch (err) {
+      loadError = err;
+    }
+
+    if (existingKey) {
+      this.groupKeys.set(convoId, { key: existingKey, version: existingVersion });
+      return existingKey;
+    }
+
+    if (
+      loadError &&
+      apiErrorStatus(loadError) !== undefined &&
+      apiErrorStatus(loadError) !== 404
+    ) {
+      throw loadError;
+    }
+
+    // 2) Aucune clé utilisable pour cet utilisateur. Si la conversation n'a
+    //    aucune clé de groupe (404 metadata), on démarre à la version 1 ; sinon
+    //    on continue après la version active pour ne pas écraser une clé existante.
+    //    Si la clé existait mais n'était pas déchiffrable (clé courante
+    //    incohérente), on republie une nouvelle version : le serveur applique
+    //    les droits (403 sur default_global pour un non-admin → envoi bloqué
+    //    avec un message explicite, aucun contournement).
+    let version = 1;
+    try {
+      const meta = await apiFetch<GroupKeyMetadata>(
+        `/conversations/${convoId}/group-key-metadata`
+      );
+      version = meta.version + 1;
+    } catch (err) {
+      if (apiErrorStatus(err) !== 404) throw err;
+    }
+
+    const pubkeys = await fetchMemberPubkeys(convoId);
+    const groupKey = na.randombytes_buf(32);
+    const distributions: Record<string, string> = {};
+
+    for (const [uid, pubB64] of Object.entries(pubkeys)) {
+      try {
+        const pub = na.from_base64(pubB64, na.base64_variants.ORIGINAL);
+        distributions[uid] = na.to_base64(
+          na.crypto_box_seal(groupKey, pub),
+          na.base64_variants.ORIGINAL
+        );
+      } catch (e) {
+        throw new Error(
+          `[e2ee] Échec de distribution de la clé pour ${uid} — clé publique invalide : ${e instanceof Error ? e.message : String(e)}`
+        );
+      }
+    }
+
+    if (Object.keys(distributions).length === 0) {
+      throw new Error('[e2ee] Aucun membre actif avec une clé publique : distribution impossible.');
+    }
+
+    try {
+      await apiFetch(`/conversations/${convoId}/keys`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ distributions, keyVersion: version }),
+      });
+    } catch (err) {
+      if (apiErrorStatus(err) === 403 && convoId === 'default_global') {
+        throw new Error(
+          "[e2ee] Clé de groupe du Groupe Global absente : un administrateur doit " +
+            "initialiser le groupe avant que les membres puissent écrire. Envoi bloqué."
+        );
+      }
+      throw err;
+    }
+
+    this.groupKeys.set(convoId, { key: groupKey, version });
     return groupKey;
   }
 
@@ -142,7 +295,7 @@ export class E2EE {
       }
     }
 
-    await apiFetch(`/api/conversations/${convoId}/keys`, {
+    await apiFetch(`/conversations/${convoId}/keys`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ distributions, keyVersion: version }),
@@ -167,7 +320,7 @@ export class E2EE {
     const pub = na.from_base64(newMemberPubkeyB64, na.base64_variants.ORIGINAL);
     const sealed = na.crypto_box_seal(groupKey, pub);
 
-    await apiFetch(`/api/conversations/${convoId}/add-member-key`, {
+    await apiFetch(`/conversations/${convoId}/add-member-key`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -206,7 +359,7 @@ export class E2EE {
       }
     }
 
-    await apiFetch(`/api/conversations/${convoId}/keys`, {
+    await apiFetch(`/conversations/${convoId}/keys`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ distributions, keyVersion: version }),
